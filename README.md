@@ -5,8 +5,12 @@ Discoger Bot is a Telegram bot that allows you to be notified when a new sale fo
 ## Features
 
 - Follow Discogs releases or masters and get a Telegram message when a new listing appears (price, condition, shipping origin, suggested price)
+- Buttons under each alert: open the listing, pause alerts for that release for 7 days, or unfollow it
+- "Good deal" badge when a listing is at least 20% under the Discogs suggested price for its media condition
 - Synchronize your Discogs wantlist (`/wantlist`)
-- Scheduled checks (every `schedule_time` minutes) with Cloudflare-resilient scraping (curl_cffi with browser impersonation, automatic retries)
+- `/status`: when your list was last checked and when the next check is
+- `/stats` (admin only): users, followed releases, checks, errors and alerts sent over the last 24h
+- Scheduled checks (every `schedule_time` minutes) with Cloudflare-resilient scraping (curl_cffi with browser impersonation); while the website is blocked, alerts come from the Discogs API
 - Optional admin alert on Telegram when checks fail (e.g. Cloudflare blocking)
 
 ## Usage

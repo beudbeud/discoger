@@ -12,8 +12,11 @@ class Notifier:
         self.sent = []
         self.blocked = blocked
 
+        self.kwargs = []
+
     def __call__(self, chat_id, text, **kwargs):
         self.sent.append((chat_id, text))
+        self.kwargs.append(kwargs)
         return not self.blocked
 
 
@@ -64,7 +67,7 @@ def test_new_sell_notifies_and_saves(tmp_path, monkeypatch):
     checker, dbs = make_checker(tmp_path, notify)
     seed(dbs, "111", [make_item()])
     monkeypatch.setattr(scrap, "check_sales", lambda *a, **k: [dict(SELL)])
-    monkeypatch.setattr(scrap, "get_suggestion_price", lambda d, rid: "12 EUR")
+    monkeypatch.setattr(scrap, "get_price_suggestions", lambda d, rid: {"Mint (M)": {"value": 12, "currency": "EUR"}})
 
     stats = checker.check_user("111")
 
@@ -101,10 +104,10 @@ def test_block_pauses_all_checks(tmp_path, monkeypatch):
 
     stats = checker.check_user("111")
 
-    # first block stops the cycle: the item the worker already started is
-    # skipped, not scraped, and the profile rotates
-    assert stats["cf_errors"] == 1
-    assert stats["checked"] == 1
+    # the second 403 in a row stops the cycle: the item the worker already
+    # started is skipped, not scraped, and the profile rotates
+    assert stats["cf_errors"] == 2
+    assert stats["checked"] == 2
     assert checker.blocked()
     assert checker._session_epoch == 1
     assert notify.sent == []
@@ -112,6 +115,27 @@ def test_block_pauses_all_checks(tmp_path, monkeypatch):
     assert checker.check_user("222")["checked"] == 0
     checker.blocked_until = 0
     assert checker.check_user("222")["checked"] == 1
+
+
+def test_lone_403_skips_only_that_release(tmp_path, monkeypatch):
+    checker, dbs = make_checker(tmp_path, Notifier())
+    seed(dbs, "111", [make_item("1"), make_item("2", last_sell={"id": "100"}), make_item("3")])
+    calls = []
+
+    def flaky(http, url, unofficial, release_id, type_sell):
+        calls.append(release_id)
+        if release_id in ("1", "3"):
+            raise scrap.ScrapeError("403", cloudflare=True)
+        return [dict(SELL)]
+
+    monkeypatch.setattr(scrap, "check_sales", flaky)
+    stats = checker.check_user("111")
+
+    # 403s separated by a success never pause the site
+    assert calls == ["1", "2", "3"]
+    assert stats["cf_errors"] == 2
+    assert not checker.blocked()
+    assert checker._session_epoch == 0
 
 
 def test_rate_limit_keeps_profile(tmp_path, monkeypatch):
@@ -124,6 +148,8 @@ def test_rate_limit_keeps_profile(tmp_path, monkeypatch):
     monkeypatch.setattr(scrap, "check_sales", limited)
     checker.check_user("111")
     assert checker.blocked()
+    # short pause: a 429 is about pace, not a block
+    assert checker.blocked_until - time.time() <= checker.rate_cooldown
     assert checker._session_epoch == 0
 
 
@@ -132,7 +158,7 @@ def test_blocked_user_db_removed(tmp_path, monkeypatch):
     checker, dbs = make_checker(tmp_path, notify)
     seed(dbs, "111", [make_item()])
     monkeypatch.setattr(scrap, "check_sales", lambda *a, **k: [dict(SELL)])
-    monkeypatch.setattr(scrap, "get_suggestion_price", lambda d, rid: "12 EUR")
+    monkeypatch.setattr(scrap, "get_price_suggestions", lambda d, rid: {"Mint (M)": {"value": 12, "currency": "EUR"}})
 
     checker.check_user("111")
 
@@ -328,3 +354,76 @@ def test_master_scraped_even_when_api_says_zero(tmp_path, monkeypatch):
     checker.check_user("111")
 
     assert scraped == [1]
+
+
+def test_alert_has_buttons_and_counts(tmp_path, monkeypatch):
+    notify = Notifier()
+    checker, dbs = make_checker(tmp_path, notify)
+    seed(dbs, "111", [make_item()])
+    monkeypatch.setattr(scrap, "check_sales", lambda *a, **k: [dict(SELL)])
+
+    checker.check_user("111")
+
+    buttons = notify.kwargs[0]["reply_markup"].keyboard
+    assert buttons[0][0].url == SELL["url"]
+    assert [b.callback_data for b in buttons[1]] == ["pause:42", "unfollow:42"]
+    assert checker.recent_stats() == {"checked": 1, "errors": 0, "cf_errors": 0, "alerts": 1}
+    assert "111" in checker.last_checked
+
+
+def test_good_deal_badge_uses_listing_condition(tmp_path, monkeypatch):
+    notify = Notifier()
+    checker, dbs = make_checker(tmp_path, notify)
+    seed(dbs, "111", [make_item(release_id="1"), make_item(release_id="2")])
+    cheap = dict(SELL, media_condition="Very Good Plus (VG+)")  # EUR 10.00
+    monkeypatch.setattr(scrap, "check_sales", lambda *a, **k: [dict(cheap)])
+    suggestions = {
+        "1": {"Very Good Plus (VG+)": {"value": 20.0, "currency": "EUR"}},
+        # 10 vs 11: not far enough under
+        "2": {"Very Good Plus (VG+)": {"value": 11.0, "currency": "EUR"}},
+    }
+    monkeypatch.setattr(scrap, "get_price_suggestions", lambda d, rid: suggestions[rid])
+
+    checker.check_user("111")
+
+    texts = dict(zip(["1", "2"], (t for _, t in notify.sent)))
+    assert texts["1"].startswith("🔥 Good deal: 50% under")
+    assert "Recommended price: 20.0 EUR" in texts["1"]
+    assert "Good deal" not in texts["2"]
+
+
+def test_deal_needs_same_currency():
+    from discoger.checker import deal_line
+    assert deal_line({"price": "USD 1.00"}, {"value": 20.0, "currency": "EUR"}) == ""
+    assert deal_line({"price": "EUR 1.00"}, None) == ""
+
+
+def test_paused_release_skipped_then_resumes_with_newest_only(tmp_path, monkeypatch):
+    notify = Notifier()
+    checker, dbs = make_checker(tmp_path, notify)
+    item = make_item(last_sell={"id": "100"})
+    item["paused_until"] = time.time() + 3600
+    seed(dbs, "111", [item])
+    monkeypatch.setattr(scrap, "check_sales", lambda *a, **k: [sale(103), sale(102), sale(101)])
+
+    assert checker.check_user("111")["checked"] == 0
+    assert notify.sent == []
+
+    db = dbs.open("111")
+    db["release_list"][0]["paused_until"] = time.time() - 1
+    db.save()
+    checker.check_user("111")
+
+    # back from the pause: the newest listing only, not the backlog
+    assert len(notify.sent) == 1
+    assert notify.sent[0][1].endswith("/sell/item/103")
+    assert not dbs.open("111")["release_list"][0]["paused_until"]
+
+
+def test_next_check_matches_due_chat_ids(tmp_path):
+    checker, dbs = make_checker(tmp_path, Notifier())
+    for chat_id in ["100", "-102"]:
+        seed(dbs, chat_id, [make_item()])
+        minute = checker.next_check(chat_id, 45, minute=1000)
+        assert 1000 <= minute < 1045
+        assert chat_id in checker.due_chat_ids(45, minute=minute)

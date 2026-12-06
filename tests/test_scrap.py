@@ -79,21 +79,21 @@ def test_unofficial_skipped():
     assert sales[0]["id"] == "123456"
 
 
-def test_cloudflare_403_raises_after_retries(monkeypatch):
+def test_cloudflare_403_raises_without_retry(monkeypatch):
     monkeypatch.setattr(scrap.time, "sleep", lambda s: None)
     http = Http(Resp(status=403, headers={"cf-mitigated": "challenge"}))
     with pytest.raises(scrap.ScrapeError) as exc:
         scrap.check_sales(http, "https://x", True, "42", "master")
     assert exc.value.cloudflare is True
-    assert http.calls == 3
+    assert exc.value.rate_limited is False
+    assert http.calls == 1
 
 
-def test_cloudflare_retry_recovers(monkeypatch):
-    monkeypatch.setattr(scrap.time, "sleep", lambda s: None)
-    http = Http(Resp(status=403), Resp(text=LISTING_HTML))
-    sales = scrap.check_sales(http, "https://x", True, "42", "release")
-    assert sales[0]["id"] == "123456"
-    assert http.calls == 2
+def test_cloudflare_challenge_with_200_raises(monkeypatch):
+    http = Http(Resp(headers={"cf-mitigated": "challenge"}))
+    with pytest.raises(scrap.ScrapeError) as exc:
+        scrap.check_sales(http, "https://x", True, "42", "release")
+    assert exc.value.cloudflare is True
 
 
 def test_transient_network_error_recovers(monkeypatch):

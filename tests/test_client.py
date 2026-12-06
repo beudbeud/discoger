@@ -64,3 +64,32 @@ def test_open_registration_lets_new_chats_in(tmp_path):
     calls = []
     client._guard(lambda message: calls.append(message.chat.id))(SimpleNamespace(chat=SimpleNamespace(id=2)))
     assert calls == [2]
+
+
+def click(client, chat_id, data):
+    answers = []
+    client.bot.answer_callback_query = lambda call_id, text: answers.append(text)
+    client._handle_button(SimpleNamespace(id="c", data=data, message=SimpleNamespace(chat=SimpleNamespace(id=chat_id))))
+    return answers[0]
+
+
+def test_buttons_pause_and_unfollow(tmp_path):
+    client = make_client(tmp_path, allow_registration=True)
+    db = client.dbs.open(1)
+    db["release_list"] = [{"release_id": "42"}, {"release_id": "43"}]
+    db.save()
+
+    assert "7 days" in click(client, 1, "pause:42")
+    assert client.dbs.open(1)["release_list"][0]["paused_until"] > 0
+
+    assert "Removed" in click(client, 1, "unfollow:43")
+    assert [i["release_id"] for i in client.dbs.open(1)["release_list"]] == ["42"]
+
+    assert "anymore" in click(client, 1, "unfollow:43")
+
+
+def test_stats_admin_only(tmp_path):
+    client = make_client(tmp_path, allow_registration=True)
+    client.admin_chat_id = "999"
+    client._handle_stats(SimpleNamespace(chat=SimpleNamespace(id=1)))
+    assert client.bot.sent == []

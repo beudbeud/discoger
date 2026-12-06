@@ -14,7 +14,7 @@ from time import sleep
 from telebot import types, util, telebot
 
 from discoger import scrap, utils
-from discoger.checker import Checker
+from discoger.checker import PAUSE_DAYS, Checker
 from discoger.database import UserDatabases
 
 
@@ -36,6 +36,8 @@ class Discoger:
         self.bot = telebot.TeleBot(self.token)
         self.log_level = self.config["DEFAULT"].get("log_level", fallback="INFO")
         self.allow_registration = self.config["DEFAULT"].getboolean("allow_registration", fallback=True)
+        self.schedule_time = int(self.config["DEFAULT"]["schedule_time"])
+        self.admin_chat_id = self.config["telegram"].get("admin_chat_id", fallback=None)
 
         handler = logging.StreamHandler()
         handler.setFormatter(utils.CustomFormatter())
@@ -47,6 +49,7 @@ class Discoger:
             "/start": "Get used to the bot",
             "/help": "Gives you information about the available commands",
             "/list": "Show all items in your following list",
+            "/status": "When your list was last checked and when the next check is",
             "/delete": "Delete item from the following list",
             "/wantlist": "Synchronize Discogs wantlist to following list",
             "https://www.discogs.com/release|master/.*": "Add release or master release in following list (ex: https://www.discogs.com/release/26741825)",
@@ -65,7 +68,7 @@ class Discoger:
             dbs=self.dbs,
             notify=functools.partial(utils.send_msg, self.bot),
             disable_unofficial=self.config["DEFAULT"].getboolean("disable_unofficial", fallback=True),
-            admin_chat_id=self.config["telegram"].get("admin_chat_id", fallback=None),
+            admin_chat_id=self.admin_chat_id,
             discogs_url=self.discogs_url,
         )
 
@@ -89,6 +92,7 @@ class Discoger:
         markup.row(
             types.KeyboardButton("/list"),
             types.KeyboardButton("/delete"),
+            types.KeyboardButton("/status"),
         )
         help_text = "What do you want?\n"
         for key, description in self.commands.items():
@@ -158,13 +162,17 @@ class Discoger:
             lines = []
             for idx, item in enumerate(db["release_list"]):
                 sell_type = item.get("type", "release")
-                lines.append("%s: %s - %s %s/%s/%s" % (
+                paused = ""
+                if (item.get("paused_until") or 0) > time.time():
+                    paused = " (paused until %s)" % time.strftime("%d/%m", time.localtime(item["paused_until"]))
+                lines.append("%s: %s - %s %s/%s/%s%s" % (
                     idx,
                     item["artist"],
                     item["title"],
                     self.discogs_url,
                     sell_type,
                     item["release_id"],
+                    paused,
                 ))
         for chunk in util.split_string("\n".join(lines), 3000):
             utils.send_msg(self.bot, chat_id, chunk, disable_web_page_preview=True)
@@ -190,6 +198,76 @@ class Discoger:
             db["release_list"] = release_list
             db.save()
         utils.send_msg(self.bot, chat_id, "%s is deleted from following list" % idx)
+
+    def _handle_button(self, call):
+        """Unfollow / Pause buttons under the alerts."""
+        chat_id = call.message.chat.id
+        action, _, release_id = call.data.partition(":")
+        with self.dbs.lock(chat_id):
+            db = self.dbs.open(chat_id)
+            release_list = db.get("release_list") or []
+            idx = next((i for i, item in enumerate(release_list) if str(item["release_id"]) == release_id), None)
+            if idx is None:
+                answer = "Not in your following list anymore"
+            elif action == "unfollow":
+                release_list.pop(idx)
+                answer = "Removed from your following list"
+            else:
+                release_list[idx]["paused_until"] = time.time() + PAUSE_DAYS * 86400
+                answer = "No alerts for this one during %s days" % PAUSE_DAYS
+            if idx is not None:
+                db["release_list"] = release_list
+                db.save()
+        try:
+            self.bot.answer_callback_query(call.id, answer)
+        except Exception as e:
+            # an answer to a click older than a few minutes is refused, the change is done anyway
+            logging.warning("Could not answer button click from %s: %s" % (chat_id, e))
+
+    def _handle_status(self, message):
+        chat_id = message.chat.id
+        with self.dbs.lock(chat_id):
+            db = self.dbs.open(chat_id)
+            release_list = db.get("release_list") or []
+        now = time.time()
+        paused = sum(1 for item in release_list if (item.get("paused_until") or 0) > now)
+        lines = ["Following %s release(s)%s" % (len(release_list), ", %s paused" % paused if paused else "")]
+        last = self.checker.last_checked.get(str(chat_id))
+        if last:
+            lines.append("Last check: %s min ago" % int((now - last) // 60))
+        next_minute = self.checker.next_check(chat_id, self.schedule_time)
+        lines.append("Next check: in %s min" % max(0, int(next_minute - now // 60)))
+        lines.append(self._website_status(now))
+        utils.send_msg(self.bot, chat_id, "\n".join(lines), parse_mode=None)
+
+    def _handle_stats(self, message):
+        chat_id = message.chat.id
+        if not self.admin_chat_id or str(chat_id) != str(self.admin_chat_id):
+            return
+        users = self.dbs.chat_ids()
+        followed, distinct, paused = 0, set(), 0
+        now = time.time()
+        for user in users:
+            with self.dbs.lock(user):
+                release_list = self.dbs.open(user).get("release_list") or []
+            followed += len(release_list)
+            distinct.update(str(item["release_id"]) for item in release_list)
+            paused += sum(1 for item in release_list if (item.get("paused_until") or 0) > now)
+        recent = self.checker.recent_stats()
+        lines = [
+            "Users: %s" % len(users),
+            "Followed: %s (%s distinct, %s paused)" % (followed, len(distinct), paused),
+            "Last 24h: %s checks, %s errors (%s Cloudflare 403/429), %s alerts sent"
+            % (recent["checked"], recent["errors"], recent["cf_errors"], recent["alerts"]),
+            self._website_status(now),
+        ]
+        utils.send_msg(self.bot, chat_id, "\n".join(lines), parse_mode=None)
+
+    def _website_status(self, now):
+        if self.checker.blocked():
+            return "Discogs website: paused for %s more min, alerts come from the API meanwhile" % (
+                int((self.checker.blocked_until - now) // 60) + 1)
+        return "Discogs website: OK"
 
     def _handle_wantlist(self, message):
         chat_id = message.chat.id
@@ -243,7 +321,7 @@ class Discoger:
             return True
 
     def _scheduled_check(self):
-        due = self.checker.due_chat_ids(int(self.config["DEFAULT"]["schedule_time"]))
+        due = self.checker.due_chat_ids(self.schedule_time)
         if not due:
             return
         # ponytail: a user whose minute lands while another check runs waits a
@@ -291,6 +369,21 @@ class Discoger:
         self.bot.register_message_handler(
             self._guard(self._handle_wantlist),
             commands=["wantlist"],
+            pass_bot=False,
+        )
+        self.bot.register_message_handler(
+            self._guard(self._handle_status),
+            commands=["status"],
+            pass_bot=False,
+        )
+        self.bot.register_message_handler(
+            self._handle_stats,
+            commands=["stats"],
+            pass_bot=False,
+        )
+        self.bot.register_callback_query_handler(
+            self._handle_button,
+            func=lambda call: (call.data or "").startswith(("pause:", "unfollow:")),
             pass_bot=False,
         )
         self.bot.register_message_handler(

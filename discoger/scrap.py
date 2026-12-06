@@ -47,15 +47,15 @@ def get_stats(d, release_id, type_sell):
     return {"num_for_sale": num, "lowest_price": lowest, "currency": currency}
 
 
-def get_suggestion_price(d, release_id):
+def get_price_suggestions(d, release_id):
+    """Suggested prices per condition from the API, keyed like the website's
+    condition text: {"Very Good Plus (VG+)": {"value": 12.5, "currency": "EUR"}, ...}.
+    {} on any API error."""
     try:
-        _info = d.release(release_id)
-        value = _info.price_suggestions.mint.value
-        currency = _info.price_suggestions.mint.currency
-        return "%s %s" % (round(value, 2), currency)
+        return d._get("%s/marketplace/price_suggestions/%s" % (d._base_url, release_id)) or {}
     except Exception as e:
-        logging.warning("Could not fetch suggestion price for release %s: %s" % (release_id, e))
-        return "Unknown"
+        logging.warning("Could not fetch price suggestions for release %s: %s" % (release_id, e))
+        return {}
 
 
 def check_sales(http, discogs_url, disable_unofficial, release_id, type_sell):
@@ -67,11 +67,11 @@ def check_sales(http, discogs_url, disable_unofficial, release_id, type_sell):
     cloudflare = False
     rate_limited = False
     try:
-        # ponytail: Cloudflare 403s and TLS hiccups (parallel handshakes) are
-        # intermittent, a retry on the same session usually passes
+        # TLS hiccups (parallel handshakes) are intermittent, a retry usually passes
         for attempt in range(3):
             try:
                 response = http.get(url, timeout=10)
+                break
             except Exception as e:
                 if attempt == 2:
                     raise
@@ -80,18 +80,16 @@ def check_sales(http, discogs_url, disable_unofficial, release_id, type_sell):
                     % (release_id, attempt + 1, e)
                 )
                 time.sleep(2)
-                continue
-            # ponytail: 429 counts as a block (cycle abort) but is not retried,
-            # retrying a rate limit 2s later only digs deeper
-            rate_limited = response.status_code == 429
-            cloudflare = response.status_code in (403, 429) or "cf-mitigated" in response.headers
-            if not cloudflare or rate_limited:
-                break
+        # 403/429 are not retried: a retry 2s later never passed a 403 and only
+        # digs deeper into a rate limit
+        rate_limited = response.status_code == 429
+        cloudflare = response.status_code in (403, 429) or "cf-mitigated" in response.headers
+        if cloudflare:
             logging.warning(
-                "Cloudflare check FAILED for release %s (attempt %s/3, status %s, cf-ray %s)"
-                % (release_id, attempt + 1, response.status_code, response.headers.get("cf-ray", "?"))
+                "Cloudflare check FAILED for release %s (status %s, cf-ray %s)"
+                % (release_id, response.status_code, response.headers.get("cf-ray", "?"))
             )
-            time.sleep(2)
+            raise ScrapeError("HTTP Error %s" % response.status_code)
         response.raise_for_status()
         logging.debug(
             "Cloudflare check OK for release %s (status %s)"

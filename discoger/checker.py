@@ -1,9 +1,11 @@
 import logging
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from curl_cffi import requests as curl_requests
+from telebot import types
 
 from discoger import scrap
 
@@ -19,6 +21,7 @@ def new_session(profile):
 
 
 NEW_SELL_TEXT = (
+    "%s"
     "**New release for:**\n"
     "%s - %s\n"
     "Price: %s\n"
@@ -28,6 +31,40 @@ NEW_SELL_TEXT = (
     "Shipping from: %s\n"
     "%s"
 )
+
+
+# a listing this far under the suggested price for its condition is flagged
+DEAL_RATIO = 0.8
+PAUSE_DAYS = 7
+
+
+def alert_buttons(release_id, url):
+    markup = types.InlineKeyboardMarkup()
+    markup.row(types.InlineKeyboardButton("Open on Discogs", url=url))
+    markup.row(
+        types.InlineKeyboardButton("Pause %s days" % PAUSE_DAYS, callback_data="pause:%s" % release_id),
+        types.InlineKeyboardButton("Unfollow", callback_data="unfollow:%s" % release_id),
+    )
+    return markup
+
+
+def format_price(ref):
+    return "%s %s" % (round(ref["value"], 2), ref["currency"]) if ref and ref.get("value") else "Unknown"
+
+
+def deal_line(sale, ref):
+    """Badge line when the listing is well under the suggested price, else ""."""
+    try:
+        currency, value = sale["price"].split(" ", 1)
+        value = float(value)
+    except (ValueError, KeyError):
+        return ""
+    # API suggestions come in the token owner's currency: compare like with like
+    if not ref or not ref.get("value") or ref.get("currency") != currency:
+        return ""
+    if value > ref["value"] * DEAL_RATIO:
+        return ""
+    return "🔥 Good deal: %d%% under the suggested price\n" % round((1 - value / ref["value"]) * 100)
 
 
 MARKET_TEXT = (
@@ -48,7 +85,8 @@ class Checker:
     """
 
     def __init__(self, d, dbs, notify, disable_unofficial=True, admin_chat_id=None,
-                 discogs_url="https://www.discogs.com", pause=2.5, workers=1, cooldown=3600):
+                 discogs_url="https://www.discogs.com", pause=2.5, workers=1, cooldown=3600,
+                 rate_cooldown=600):
         self.d = d
         self.dbs = dbs
         self.notify = notify
@@ -62,12 +100,18 @@ class Checker:
         # ponytail: pool threads live for the bot's lifetime, so the per-thread
         # sessions below stay long-lived too (renewed only after CF failures)
         self.pool = ThreadPoolExecutor(max_workers=workers)
-        # ponytail: one block (403 after retries, or 429) pauses every check for
-        # `cooldown` seconds: hammering a blocked IP only extends the block
+        # 403s on two releases in a row pause every scrape for `cooldown`
+        # seconds: hammering a blocked IP only extends the block. A 429 is about
+        # pace, not a block, so it pauses for the shorter `rate_cooldown`
         self.cooldown = cooldown
+        self.rate_cooldown = rate_cooldown
         self.blocked_until = 0
         self._local = threading.local()
         self._session_epoch = 0
+        # for /status and /stats: lost on restart, which is fine for both
+        self.last_checked = {}
+        self.history = deque()  # (time, stats, alerts sent), last 24h
+        self.alerts_sent = 0
 
     def _get_session(self):
         """One long-lived session per pool thread, recreated when the epoch bumps."""
@@ -89,6 +133,9 @@ class Checker:
         updates = {}
         bot_blocked = False
         stats = {"checked": 0, "errors": 0, "cf_errors": 0}
+        # True when the previous scrape got a 403: a lone 403 is one page
+        # (the next release passes seconds later), two in a row is the site
+        last_403 = [False]
 
         def check_one(item):
             """API stats always (even while blocked), website scrape when allowed.
@@ -107,15 +154,24 @@ class Checker:
             # reach ~30 requests/min, and the site answered 429 after ~2 min
             time.sleep(self.pause)
             try:
-                return market, scrap.check_sales(
+                sales = scrap.check_sales(
                     self._get_session(), self.discogs_url, self.disable_unofficial,
                     item["release_id"], type_sell,
-                ), None
+                )
             except Exception as e:
                 # block from the worker, before it picks up the next item
                 if getattr(e, "cloudflare", False) and not self.blocked():
-                    self.block(rate_limited=e.rate_limited)
+                    if e.rate_limited or last_403[0]:
+                        self.block(rate_limited=e.rate_limited)
+                    else:
+                        last_403[0] = True
+                        logging.warning(
+                            "Cloudflare 403 on release %s only, API fallback until next cycle"
+                            % item["release_id"]
+                        )
                 return market, None, e
+            last_403[0] = False
+            return market, sales, None
 
         # ponytail: scraping runs in the pool, notifications and DB decisions
         # stay in this thread (as_completed loop is sequential)
@@ -154,29 +210,36 @@ class Checker:
         only moves past listings actually sent, so a failed send is retried.
         Returns False if the user blocked the bot."""
         last = item.get("last_sell") or {}
-        if last.get("id"):
+        # paused items are not checked, so a paused_until still set has expired
+        resumed = bool(item.get("paused_until"))
+        if resumed:
+            update["paused_until"] = 0
+        if last.get("id") and not resumed:
             new = [sale for sale in sales if int(sale["id"]) > int(last["id"])]
         else:
-            # first check of this release: only the newest, not a 25-alert flood
+            # first check of this release, or back from a pause: only the
+            # newest, not a 25-alert flood
             new = sales[:1]
         if not new:
             logging.info("No new item for %s - %s" % (item["artist"], item["title"]))
             return True
-        suggestion = scrap.get_suggestion_price(self.d, item["release_id"])
+        # a master id is not a release id: no suggestion for masters
+        suggestions = {} if item.get("type") == "master" else scrap.get_price_suggestions(self.d, item["release_id"])
         for sale in reversed(new):
             logging.info("New item %s for %s - %s" % (sale["id"], item["artist"], item["title"]))
+            ref = suggestions.get(sale["media_condition"])
             text = NEW_SELL_TEXT % (
+                deal_line(sale, ref),
                 item["artist"],
                 item["title"],
                 sale["price"],
-                suggestion,
+                format_price(ref or suggestions.get("Mint (M)")),
                 sale["media_condition"],
                 sale["sleeve_condition"],
                 sale["shipping_from"],
                 sale["url"],
             )
-            sent = self.notify(chat_id, text, photo=item.get("image") or None,
-                               disable_web_page_preview=not item.get("image"))
+            sent = self._send_alert(chat_id, item, text, sale["url"])
             if not sent:
                 return sent
             update["last_sell"] = sale
@@ -213,10 +276,17 @@ class Checker:
             market["currency"],
             self._sell_url(item),
         )
-        sent = self.notify(chat_id, text, photo=item.get("image") or None,
-                           disable_web_page_preview=not item.get("image"))
+        sent = self._send_alert(chat_id, item, text, self._sell_url(item))
         if sent:
             update["market"] = market
+        return sent
+
+    def _send_alert(self, chat_id, item, text, url):
+        sent = self.notify(chat_id, text, photo=item.get("image") or None,
+                           disable_web_page_preview=not item.get("image"),
+                           reply_markup=alert_buttons(item["release_id"], url))
+        if sent:
+            self.alerts_sent += 1
         return sent
 
     def _sell_url(self, item):
@@ -228,14 +298,15 @@ class Checker:
         return time.time() < self.blocked_until
 
     def block(self, rate_limited):
-        self.blocked_until = time.time() + self.cooldown
+        cooldown = self.rate_cooldown if rate_limited else self.cooldown
+        self.blocked_until = time.time() + cooldown
         # a 429 is about pace, not fingerprint: keep the profile that passed
         if not rate_limited:
             self.renew_sessions()
         logging.error(
             "%s, pausing all checks for %s min (profile: %s)"
             % ("Rate limited (429)" if rate_limited else "Cloudflare block (403)",
-               self.cooldown // 60, PROFILES[self._session_epoch % len(PROFILES)])
+               cooldown // 60, PROFILES[self._session_epoch % len(PROFILES)])
         )
 
     def check_user(self, chat_id):
@@ -271,7 +342,12 @@ class Checker:
                         db["release_list"][i]["image"] = image_updates[item["release_id"]]
                 db.save()
 
-        updates, bot_blocked, stats = self.process_releases(stored_chat_id, release_list)
+        now = time.time()
+        active = [item for item in release_list if (item.get("paused_until") or 0) <= now]
+        alerts_before = self.alerts_sent
+        updates, bot_blocked, stats = self.process_releases(stored_chat_id, active)
+        self.last_checked[str(chat_id)] = time.time()
+        self._record(stats, self.alerts_sent - alerts_before)
 
         if bot_blocked:
             self.dbs.delete(chat_id)
@@ -285,6 +361,29 @@ class Checker:
                 db.save()
 
         return stats
+
+    def _record(self, stats, alerts):
+        now = time.time()
+        self.history.append((now, stats, alerts))
+        while self.history and self.history[0][0] < now - 86400:
+            self.history.popleft()
+
+    def recent_stats(self):
+        """Checks, errors and alerts sent over the last 24h."""
+        total = {"checked": 0, "errors": 0, "cf_errors": 0, "alerts": 0}
+        cutoff = time.time() - 86400
+        for at, stats, alerts in list(self.history):
+            if at >= cutoff:
+                for key in ("checked", "errors", "cf_errors"):
+                    total[key] += stats[key]
+                total["alerts"] += alerts
+        return total
+
+    def next_check(self, chat_id, interval, minute=None):
+        """Epoch minute of the user's next scheduled check (see due_chat_ids)."""
+        if minute is None:
+            minute = int(time.time() // 60)
+        return minute + (-(int(chat_id) + minute)) % interval
 
     def due_chat_ids(self, interval, minute=None):
         """Users whose turn it is this minute: each user gets a fixed offset in
