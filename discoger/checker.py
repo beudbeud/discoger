@@ -30,6 +30,15 @@ NEW_SELL_TEXT = (
 )
 
 
+MARKET_TEXT = (
+    "**New listing for:**\n"
+    "%s - %s\n"
+    "%s for sale, from %s %s\n"
+    "(details unavailable: Discogs website blocked, they will follow)\n"
+    "%s"
+)
+
+
 class Checker:
     """Runs the sale checks over the user databases.
 
@@ -46,7 +55,7 @@ class Checker:
         self.disable_unofficial = disable_unofficial
         self.admin_chat_id = admin_chat_id
         self.discogs_url = discogs_url
-        # ponytail: per-worker pacing before each request. Discogs allows 25
+        # ponytail: per-worker pacing before each request (stats call and scrape). Discogs allows 25
         # unauthenticated requests/min (moving 60s window); 2.5s + request
         # time stays under it. 1s got 429s after ~10 requests. 0 in tests
         self.pause = pause
@@ -73,7 +82,7 @@ class Checker:
     def process_releases(self, chat_id, release_list):
         """Check all releases sequentially, notify on new listings.
 
-        Returns (updates: dict {release_id: data}, bot_blocked: bool, stats: dict).
+        Returns (updates: dict {release_id: {field: value}}, bot_blocked: bool, stats: dict).
         bot_blocked is True if a send attempt revealed the user blocked the bot;
         in that case the caller should delete the user's DB.
         """
@@ -82,65 +91,138 @@ class Checker:
         stats = {"checked": 0, "errors": 0, "cf_errors": 0}
 
         def check_one(item):
+            """API stats always (even while blocked), website scrape when allowed.
+            sales is None when the scrape did not run or failed."""
             time.sleep(self.pause)
-            if (item.get("type") or "release") == "release" and not scrap.has_listings(self.d, item["release_id"]):
-                return None
-            return scrap.check_sales(
-                self._get_session(), self.discogs_url, self.disable_unofficial,
-                item["release_id"], item.get("type") or "release",
-            )
+            type_sell = item.get("type") or "release"
+            market = scrap.get_stats(self.d, item["release_id"], type_sell)
+            # masters are always scraped: their API count is not trusted to skip
+            if type_sell == "release" and market and market["num_for_sale"] == 0:
+                return market, [], None
+            # the single worker starts the next item before the main thread can
+            # react: re-check here so nothing is scraped after a block
+            if self.blocked():
+                return market, None, None
+            # pace the scrape too: one pause per item let the stats call + scrape
+            # reach ~30 requests/min, and the site answered 429 after ~2 min
+            time.sleep(self.pause)
+            try:
+                return market, scrap.check_sales(
+                    self._get_session(), self.discogs_url, self.disable_unofficial,
+                    item["release_id"], type_sell,
+                ), None
+            except Exception as e:
+                # block from the worker, before it picks up the next item
+                if getattr(e, "cloudflare", False) and not self.blocked():
+                    self.block(rate_limited=e.rate_limited)
+                return market, None, e
 
         # ponytail: scraping runs in the pool, notifications and DB decisions
         # stay in this thread (as_completed loop is sequential)
         futures = {self.pool.submit(check_one, item): item for item in release_list}
         for future in as_completed(futures):
-            if future.cancelled():
+            if bot_blocked:
                 continue
             item = futures[future]
-            stats["checked"] += 1
-            try:
-                data_last_sell = future.result()
-            except Exception as e:
-                logging.error("Error checking release %s: %s" % (item["release_id"], e))
+            market, sales, error = future.result()
+            if error:
+                logging.error("Error checking release %s: %s" % (item["release_id"], error))
                 stats["errors"] += 1
-                if isinstance(e, scrap.ScrapeError) and e.cloudflare:
+                if getattr(error, "cloudflare", False):
                     stats["cf_errors"] += 1
-                    if not self.blocked():
-                        self.block(rate_limited=e.rate_limited)
-                    for f in futures:
-                        f.cancel()
-                continue
+            if sales is not None or error:
+                stats["checked"] += 1
 
-            if data_last_sell:
-                if not item["last_sell"] or int(data_last_sell["id"]) > int(item["last_sell"]["id"]):
-                    logging.info("New item for %s - %s" % (item["artist"], item["title"]))
-                    suggestion = scrap.get_suggestion_price(self.d, item["release_id"])
-                    text = NEW_SELL_TEXT % (
-                        item["artist"],
-                        item["title"],
-                        data_last_sell["price"],
-                        suggestion,
-                        data_last_sell["media_condition"],
-                        data_last_sell["sleeve_condition"],
-                        data_last_sell["shipping_from"],
-                        data_last_sell["url"],
-                    )
-                    sent = self.notify(chat_id, text, photo=item.get("image") or None,
-                                       disable_web_page_preview=not item.get("image"))
-                    if sent is False:
-                        bot_blocked = True
-                        for f in futures:
-                            f.cancel()
-                        continue
-                    # failed send (None): keep last_sell so the next cycle retries
-                    if sent:
-                        updates[item["release_id"]] = data_last_sell
-                else:
-                    logging.info("Not new item for %s - %s" % (item["artist"], item["title"]))
+            update = {}
+            if sales is not None:
+                sent = self._notify_sales(chat_id, item, sales, update)
+                if market and sent is not False:
+                    update["market"] = market
             else:
-                logging.info("Nothing available for %s - %s" % (item["artist"], item["title"]))
+                sent = self._notify_market(chat_id, item, market, update)
+            if sent is False:
+                bot_blocked = True
+                for f in futures:
+                    f.cancel()
+            elif update:
+                updates[item["release_id"]] = update
 
         return updates, bot_blocked, stats
+
+    def _notify_sales(self, chat_id, item, sales, update):
+        """Alert every listing newer than last_sell, oldest first. last_sell
+        only moves past listings actually sent, so a failed send is retried.
+        Returns False if the user blocked the bot."""
+        last = item.get("last_sell") or {}
+        if last.get("id"):
+            new = [sale for sale in sales if int(sale["id"]) > int(last["id"])]
+        else:
+            # first check of this release: only the newest, not a 25-alert flood
+            new = sales[:1]
+        if not new:
+            logging.info("No new item for %s - %s" % (item["artist"], item["title"]))
+            return True
+        suggestion = scrap.get_suggestion_price(self.d, item["release_id"])
+        for sale in reversed(new):
+            logging.info("New item %s for %s - %s" % (sale["id"], item["artist"], item["title"]))
+            text = NEW_SELL_TEXT % (
+                item["artist"],
+                item["title"],
+                sale["price"],
+                suggestion,
+                sale["media_condition"],
+                sale["sleeve_condition"],
+                sale["shipping_from"],
+                sale["url"],
+            )
+            sent = self.notify(chat_id, text, photo=item.get("image") or None,
+                               disable_web_page_preview=not item.get("image"))
+            if not sent:
+                return sent
+            update["last_sell"] = sale
+        return True
+
+    def _notify_market(self, chat_id, item, market, update):
+        """Website unavailable: alert from the API numbers when a listing was
+        added or the lowest price dropped. last_sell is left alone, so the
+        detailed alert follows once scraping works again."""
+        if not market or market["lowest_price"] is None:
+            return True
+        known = item.get("market")
+        if not known:
+            # first numbers for this release (or upgrade): baseline, no alert
+            update["market"] = market
+            return True
+        more = market["num_for_sale"] > known["num_for_sale"]
+        # ponytail: converted prices move with exchange rates, 2% keeps rate
+        # noise from looking like a new cheaper listing
+        cheaper = (
+            market["lowest_price"] is not None
+            and known.get("lowest_price") is not None
+            and market["lowest_price"] < known["lowest_price"] * 0.98
+        )
+        if not (more or cheaper):
+            update["market"] = market
+            return True
+        logging.info("New item (API) for %s - %s" % (item["artist"], item["title"]))
+        text = MARKET_TEXT % (
+            item["artist"],
+            item["title"],
+            market["num_for_sale"],
+            market["lowest_price"],
+            market["currency"],
+            self._sell_url(item),
+        )
+        sent = self.notify(chat_id, text, photo=item.get("image") or None,
+                           disable_web_page_preview=not item.get("image"))
+        if sent:
+            update["market"] = market
+        return sent
+
+    def _sell_url(self, item):
+        if (item.get("type") or "release") == "master":
+            return "%s/sell/list?sort=listed%%2Cdesc&master_id=%s&format=Vinyl" % (self.discogs_url, item["release_id"])
+        return "%s/sell/release/%s?sort=listed%%2Cdesc" % (self.discogs_url, item["release_id"])
 
     def blocked(self):
         return time.time() < self.blocked_until
@@ -157,10 +239,12 @@ class Checker:
         )
 
     def check_user(self, chat_id):
+        # ponytail: runs during a block too: the API numbers keep flowing,
+        # only the website scrape is skipped
         if self.blocked():
-            logging.info("Checks paused after a block, skipping user %s" % chat_id)
-            return {"checked": 0, "errors": 0, "cf_errors": 0}
-        logging.info("Check user list %s" % chat_id)
+            logging.info("Website paused after a block, API-only check for user %s" % chat_id)
+        else:
+            logging.info("Check user list %s" % chat_id)
 
         with self.dbs.lock(chat_id):
             db = self.dbs.open(chat_id)
@@ -197,7 +281,7 @@ class Checker:
                 db = self.dbs.open(chat_id)
                 for i, item in enumerate(db["release_list"]):
                     if item["release_id"] in updates:
-                        db["release_list"][i]["last_sell"] = updates[item["release_id"]]
+                        db["release_list"][i].update(updates[item["release_id"]])
                 db.save()
 
         return stats
@@ -216,8 +300,6 @@ class Checker:
         logging.info("Check lists for %s user(s)" % len(chat_ids))
         total = {"checked": 0, "errors": 0, "cf_errors": 0}
         for chat_id in chat_ids:
-            if self.blocked():
-                break
             stats = self.check_user(chat_id)
             for key in total:
                 total[key] += stats[key]

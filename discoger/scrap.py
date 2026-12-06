@@ -2,7 +2,6 @@ import re
 import time
 import logging
 import discogs_client
-from discogs_client.models import MarketplaceStats
 from bs4 import BeautifulSoup
 
 
@@ -22,17 +21,30 @@ def fetch_image(d, release_id):
         return None
 
 
-def has_listings(d, release_id):
-    """Cheap API pre-check (authenticated budget, not the website one) so
-    releases with nothing for sale skip the scrape. True on any API error:
-    better an extra scrape than a missed listing."""
-    # ponytail: marketplace stats may lag the site by a bit; drop this
-    # pre-check if new listings start showing up late
+def get_stats(d, release_id, type_sell):
+    """Marketplace numbers from the API (not behind the website's Cloudflare):
+    {"num_for_sale": int, "lowest_price": float | None, "currency": str},
+    or None on any API error (no data, never read as a change)."""
+    # ponytail: marketplace stats may lag the site by a bit, so a fresh
+    # listing can show up one cycle late
     try:
-        return MarketplaceStats(d, {"id": release_id}).num_for_sale != 0
+        if type_sell == "master":
+            # all formats (the scrape keeps vinyl only): fallback alerts only
+            data = d._get("%s/masters/%s" % (d._base_url, release_id))
+            lowest, currency = data.get("lowest_price"), "USD"
+        else:
+            # ponytail: prices fixed to EUR, add a config key if a non-euro user shows up
+            data = d._get("%s/marketplace/stats/%s?curr_abbr=EUR" % (d._base_url, release_id))
+            price = data.get("lowest_price") or {}
+            lowest, currency = price.get("value"), price.get("currency", "EUR")
     except Exception as e:
-        logging.warning("Could not fetch marketplace stats for release %s: %s" % (release_id, e))
-        return True
+        logging.warning("Could not fetch marketplace stats for %s %s: %s" % (type_sell, release_id, e))
+        return None
+    num = data.get("num_for_sale")
+    if not isinstance(num, int):
+        # missing count is no data, never "nothing for sale"
+        return None
+    return {"num_for_sale": num, "lowest_price": lowest, "currency": currency}
 
 
 def get_suggestion_price(d, release_id):
@@ -47,6 +59,7 @@ def get_suggestion_price(d, release_id):
 
 
 def check_sales(http, discogs_url, disable_unofficial, release_id, type_sell):
+    """Eligible listings on the first page, newest (highest id) first."""
     if type_sell == "master":
         url = f"{discogs_url}/sell/list?sort=listed%2Cdesc&limit=25&master_id={release_id}&format=Vinyl"
     else:
@@ -93,8 +106,9 @@ def check_sales(http, discogs_url, disable_unofficial, release_id, type_sell):
     table = soup.find_all("table", {"class": "mpitems"})
     if not table:
         logging.debug("No listings found for release %s" % release_id)
-        return None
+        return []
 
+    sales = []
     rows = table[0].find_all("tr")
     for row in rows[1:]:
         item = row.find("a", {"class": "item_description_title"})
@@ -138,17 +152,16 @@ def check_sales(http, discogs_url, disable_unofficial, release_id, type_sell):
                     shipping_from = li.get_text(strip=True).replace("Ships From:", "").strip()
                     break
 
-        return {
+        sales.append({
             "id": re.search(r"\d+", item["href"]).group(),
             "price": "{} {}".format(price["data-currency"], price["data-pricevalue"]),
             "url": "https://www.discogs.com{}".format(item["href"]),
             "media_condition": media_condition,
             "sleeve_condition": sleeve_condition,
             "shipping_from": shipping_from,
-        }
+        })
 
-    logging.debug("No eligible listings for release %s" % release_id)
-    return None
+    return sorted(sales, key=lambda sale: int(sale["id"]), reverse=True)
 
 
 class DiscogerInfo:

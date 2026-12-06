@@ -50,26 +50,33 @@ LISTING_HTML = """
 
 
 def test_parses_listing():
-    sell = scrap.check_sales(Http(Resp(text=LISTING_HTML)), "https://x", True, "42", "release")
-    assert sell == {
+    sales = scrap.check_sales(Http(Resp(text=LISTING_HTML)), "https://x", True, "42", "release")
+    assert sales == [{
         "id": "123456",
         "price": "EUR 25.00",
         "url": "https://www.discogs.com/sell/item/123456",
         "media_condition": "Very Good Plus (VG+)",
         "sleeve_condition": "Near Mint (NM or M-)",
         "shipping_from": "France",
-    }
+    }]
 
 
-def test_no_listing_returns_none():
-    assert scrap.check_sales(Http(Resp(text="<html></html>")), "https://x", True, "42", "release") is None
+def test_every_listing_returned_newest_first():
+    second = LISTING_HTML.split("<tr>", 2)[2].rsplit("</table>", 1)[0].replace("123456", "123999")
+    html = LISTING_HTML.replace("</table>", "<tr>" + second + "</table>")
+    sales = scrap.check_sales(Http(Resp(text=html)), "https://x", True, "42", "release")
+    assert [s["id"] for s in sales] == ["123999", "123456"]
+
+
+def test_no_listing_returns_empty():
+    assert scrap.check_sales(Http(Resp(text="<html></html>")), "https://x", True, "42", "release") == []
 
 
 def test_unofficial_skipped():
     html = LISTING_HTML.replace("Animals (LP, Album)", "Animals (LP, Unofficial Release)")
-    assert scrap.check_sales(Http(Resp(text=html)), "https://x", True, "42", "release") is None
-    sell = scrap.check_sales(Http(Resp(text=html)), "https://x", False, "42", "release")
-    assert sell["id"] == "123456"
+    assert scrap.check_sales(Http(Resp(text=html)), "https://x", True, "42", "release") == []
+    sales = scrap.check_sales(Http(Resp(text=html)), "https://x", False, "42", "release")
+    assert sales[0]["id"] == "123456"
 
 
 def test_cloudflare_403_raises_after_retries(monkeypatch):
@@ -84,16 +91,16 @@ def test_cloudflare_403_raises_after_retries(monkeypatch):
 def test_cloudflare_retry_recovers(monkeypatch):
     monkeypatch.setattr(scrap.time, "sleep", lambda s: None)
     http = Http(Resp(status=403), Resp(text=LISTING_HTML))
-    sell = scrap.check_sales(http, "https://x", True, "42", "release")
-    assert sell["id"] == "123456"
+    sales = scrap.check_sales(http, "https://x", True, "42", "release")
+    assert sales[0]["id"] == "123456"
     assert http.calls == 2
 
 
 def test_transient_network_error_recovers(monkeypatch):
     monkeypatch.setattr(scrap.time, "sleep", lambda s: None)
     http = Http(ConnectionError("curl: (35) TLS connect error"), Resp(text=LISTING_HTML))
-    sell = scrap.check_sales(http, "https://x", True, "42", "release")
-    assert sell["id"] == "123456"
+    sales = scrap.check_sales(http, "https://x", True, "42", "release")
+    assert sales[0]["id"] == "123456"
     assert http.calls == 2
 
 
@@ -123,6 +130,30 @@ def test_rate_limit_429_counts_as_block_without_retry(monkeypatch):
     assert http.calls == 1
 
 
-def test_has_listings_falls_back_to_scrape_on_api_error():
-    # d=None makes the API call blow up: must not skip the scrape
-    assert scrap.has_listings(None, "42") is True
+def test_get_stats_api_error_means_no_data():
+    # d=None makes the API call blow up: no data, never a fake change
+    assert scrap.get_stats(None, "42", "release") is None
+
+
+def test_get_stats_release_and_master():
+    class D:
+        _base_url = "https://api"
+
+        def _get(self, url):
+            if "/masters/" in url:
+                return {"num_for_sale": 29, "lowest_price": 2.09}
+            assert url.endswith("/marketplace/stats/42?curr_abbr=EUR")
+            return {"num_for_sale": 1, "lowest_price": {"value": 40.0, "currency": "EUR"}}
+
+    assert scrap.get_stats(D(), "42", "release") == {"num_for_sale": 1, "lowest_price": 40.0, "currency": "EUR"}
+    assert scrap.get_stats(D(), "7", "master") == {"num_for_sale": 29, "lowest_price": 2.09, "currency": "USD"}
+
+
+def test_get_stats_missing_count_is_no_data():
+    class D:
+        _base_url = "https://api"
+
+        def _get(self, url):
+            return {"num_for_sale": None, "lowest_price": None}
+
+    assert scrap.get_stats(D(), "42", "release") is None
