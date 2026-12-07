@@ -69,23 +69,61 @@ def test_open_registration_lets_new_chats_in(tmp_path):
 def click(client, chat_id, data):
     answers = []
     client.bot.answer_callback_query = lambda call_id, text: answers.append(text)
-    client._handle_button(SimpleNamespace(id="c", data=data, message=SimpleNamespace(chat=SimpleNamespace(id=chat_id))))
+    client.bot.edits = []
+    client.bot.edit_message_reply_markup = lambda c, m, reply_markup: client.bot.edits.append(reply_markup)
+    client.bot.edit_message_text = lambda text, c, m: client.bot.edits.append(text)
+    message = SimpleNamespace(chat=SimpleNamespace(id=chat_id), message_id=7)
+    client._handle_button(SimpleNamespace(id="c", data=data, message=message))
     return answers[0]
+
+
+def seed_list(client, chat_id, count):
+    db = client.dbs.open(chat_id)
+    db["release_list"] = [{"release_id": str(40 + i), "artist": "A", "title": "T%s" % i} for i in range(count)]
+    db.save()
 
 
 def test_buttons_pause_and_unfollow(tmp_path):
     client = make_client(tmp_path, allow_registration=True)
-    db = client.dbs.open(1)
-    db["release_list"] = [{"release_id": "42"}, {"release_id": "43"}]
-    db.save()
+    seed_list(client, 1, 2)
 
-    assert "7 days" in click(client, 1, "pause:42")
+    assert "7 days" in click(client, 1, "pause:40")
     assert client.dbs.open(1)["release_list"][0]["paused_until"] > 0
 
-    assert "Removed" in click(client, 1, "unfollow:43")
-    assert [i["release_id"] for i in client.dbs.open(1)["release_list"]] == ["42"]
+    assert "Removed" in click(client, 1, "unfollow:41")
+    assert [i["release_id"] for i in client.dbs.open(1)["release_list"]] == ["40"]
+    # alert buttons leave the alert message alone
+    assert client.bot.edits == []
 
-    assert "anymore" in click(client, 1, "unfollow:43")
+    assert "anymore" in click(client, 1, "unfollow:41")
+
+
+def labels(markup):
+    return [button.text for row in markup.keyboard for button in row]
+
+
+def test_delete_list_pages_and_refreshes(tmp_path):
+    client = make_client(tmp_path, allow_registration=True)
+    seed_list(client, 1, 12)
+    keyboard = client._delete_keyboard(client.dbs.open(1)["release_list"], 0)
+    assert labels(keyboard)[:2] == ["✖ A - T0", "✖ A - T1"]
+    assert labels(keyboard)[-2:] == ["1/2", "Next ›"]
+
+    # removing from page 2 keeps page 2 shown, without the removed one
+    assert click(client, 1, "del:51:1") == "Removed A - T11"
+    assert labels(client.bot.edits[0]) == ["✖ A - T10", "‹ Prev", "2/2"]
+
+    # page 2 emptied: back to the last page left
+    click(client, 1, "del:50:1")
+    assert labels(client.bot.edits[0])[-1] == "✖ A - T9"
+    assert len(client.dbs.open(1)["release_list"]) == 10
+
+
+def test_delete_last_release_empties_message(tmp_path):
+    client = make_client(tmp_path, allow_registration=True)
+    seed_list(client, 1, 1)
+    click(client, 1, "del:40:0")
+    assert client.bot.edits == ["Your following list is empty"]
 
 
 def test_stats_admin_only(tmp_path):

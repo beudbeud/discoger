@@ -1,4 +1,5 @@
 import logging
+import re
 import threading
 import time
 from collections import deque
@@ -36,6 +37,10 @@ NEW_SELL_TEXT = (
 # a listing this far under the suggested price for its condition is flagged
 DEAL_RATIO = 0.8
 PAUSE_DAYS = 7
+# listings detailed in one grouped alert, the rest is a link to the sell page
+MAX_GROUPED = 5
+# Telegram refuses longer photo captions
+CAPTION_LIMIT = 1024
 
 
 def alert_buttons(release_id, url):
@@ -52,19 +57,31 @@ def format_price(ref):
     return "%s %s" % (round(ref["value"], 2), ref["currency"]) if ref and ref.get("value") else "Unknown"
 
 
-def deal_line(sale, ref):
-    """Badge line when the listing is well under the suggested price, else ""."""
+def deal_percent(sale, ref):
+    """How far under the suggested price the listing is, in %, or None when
+    it is not a deal (or cannot be compared)."""
     try:
         currency, value = sale["price"].split(" ", 1)
         value = float(value)
     except (ValueError, KeyError):
-        return ""
+        return None
     # API suggestions come in the token owner's currency: compare like with like
     if not ref or not ref.get("value") or ref.get("currency") != currency:
-        return ""
+        return None
     if value > ref["value"] * DEAL_RATIO:
-        return ""
-    return "🔥 Good deal: %d%% under the suggested price\n" % round((1 - value / ref["value"]) * 100)
+        return None
+    return round((1 - value / ref["value"]) * 100)
+
+
+def deal_line(sale, ref):
+    percent = deal_percent(sale, ref)
+    return "🔥 Good deal: %d%% under the suggested price\n" % percent if percent is not None else ""
+
+
+def short_condition(text):
+    """"Very Good Plus (VG+)" -> "VG+"."""
+    match = re.search(r"\(([^)]+)\)", text or "")
+    return match.group(1) if match else text
 
 
 MARKET_TEXT = (
@@ -162,12 +179,12 @@ class Checker:
                 # block from the worker, before it picks up the next item
                 if getattr(e, "cloudflare", False) and not self.blocked():
                     if e.rate_limited or last_403[0]:
-                        self.block(rate_limited=e.rate_limited)
+                        self.block(e.rate_limited, "release %s: %s" % (item["release_id"], e))
                     else:
                         last_403[0] = True
                         logging.warning(
-                            "Cloudflare 403 on release %s only, API fallback until next cycle"
-                            % item["release_id"]
+                            "Cloudflare 403 on release %s only (%s), API fallback until next cycle"
+                            % (item["release_id"], e)
                         )
                 return market, None, e
             last_403[0] = False
@@ -182,10 +199,12 @@ class Checker:
             item = futures[future]
             market, sales, error = future.result()
             if error:
-                logging.error("Error checking release %s: %s" % (item["release_id"], error))
                 stats["errors"] += 1
                 if getattr(error, "cloudflare", False):
+                    # already logged by the worker (lone 403 or block)
                     stats["cf_errors"] += 1
+                else:
+                    logging.error("Error checking release %s: %s" % (item["release_id"], error))
             if sales is not None or error:
                 stats["checked"] += 1
 
@@ -206,8 +225,9 @@ class Checker:
         return updates, bot_blocked, stats
 
     def _notify_sales(self, chat_id, item, sales, update):
-        """Alert every listing newer than last_sell, oldest first. last_sell
-        only moves past listings actually sent, so a failed send is retried.
+        """Alert the listings newer than last_sell: the usual detailed message
+        for one, a single grouped message for several. last_sell only moves
+        once the alert is sent, so a failed send is retried.
         Returns False if the user blocked the bot."""
         last = item.get("last_sell") or {}
         # paused items are not checked, so a paused_until still set has expired
@@ -220,12 +240,16 @@ class Checker:
             # first check of this release, or back from a pause: only the
             # newest, not a 25-alert flood
             new = sales[:1]
+        if not sales:
+            logging.info("Nothing available for %s - %s" % (item["artist"], item["title"]))
+            return True
         if not new:
             logging.info("No new item for %s - %s" % (item["artist"], item["title"]))
             return True
         # a master id is not a release id: no suggestion for masters
         suggestions = {} if item.get("type") == "master" else scrap.get_price_suggestions(self.d, item["release_id"])
-        for sale in reversed(new):
+        if len(new) == 1:
+            sale = new[0]
             logging.info("New item %s for %s - %s" % (sale["id"], item["artist"], item["title"]))
             ref = suggestions.get(sale["media_condition"])
             text = NEW_SELL_TEXT % (
@@ -239,11 +263,37 @@ class Checker:
                 sale["shipping_from"],
                 sale["url"],
             )
-            sent = self._send_alert(chat_id, item, text, sale["url"])
-            if not sent:
-                return sent
-            update["last_sell"] = sale
+            url = sale["url"]
+        else:
+            logging.info("%s new items for %s - %s" % (len(new), item["artist"], item["title"]))
+            text = self._grouped_text(item, new, suggestions)
+            url = self._sell_url(item)
+        sent = self._send_alert(chat_id, item, text, url)
+        if not sent:
+            return sent
+        update["last_sell"] = new[0]
         return True
+
+    def _grouped_text(self, item, new, suggestions):
+        """One message for several new listings, newest first."""
+        lines = ["**%s new listings for:**" % len(new), "%s - %s" % (item["artist"], item["title"])]
+        for sale in new[:MAX_GROUPED]:
+            ref = suggestions.get(sale["media_condition"])
+            percent = deal_percent(sale, ref)
+            lines.append("")
+            lines.append("• %s%s%s · %s / %s · %s" % (
+                sale["price"],
+                " (suggested %s)" % format_price(ref) if ref else "",
+                " 🔥 -%d%%" % percent if percent is not None else "",
+                short_condition(sale["media_condition"]),
+                short_condition(sale["sleeve_condition"]),
+                sale["shipping_from"],
+            ))
+            lines.append(sale["url"])
+        if len(new) > MAX_GROUPED:
+            lines.append("")
+            lines.append("…and %s more: %s" % (len(new) - MAX_GROUPED, self._sell_url(item)))
+        return "\n".join(lines)
 
     def _notify_market(self, chat_id, item, market, update):
         """Website unavailable: alert from the API numbers when a listing was
@@ -282,8 +332,10 @@ class Checker:
         return sent
 
     def _send_alert(self, chat_id, item, text, url):
-        sent = self.notify(chat_id, text, photo=item.get("image") or None,
-                           disable_web_page_preview=not item.get("image"),
+        # a caption too long for Telegram goes out as a plain message
+        photo = item.get("image") if len(text) <= CAPTION_LIMIT else None
+        sent = self.notify(chat_id, text, photo=photo or None,
+                           disable_web_page_preview=not photo,
                            reply_markup=alert_buttons(item["release_id"], url))
         if sent:
             self.alerts_sent += 1
@@ -297,15 +349,15 @@ class Checker:
     def blocked(self):
         return time.time() < self.blocked_until
 
-    def block(self, rate_limited):
+    def block(self, rate_limited, detail):
         cooldown = self.rate_cooldown if rate_limited else self.cooldown
         self.blocked_until = time.time() + cooldown
         # a 429 is about pace, not fingerprint: keep the profile that passed
         if not rate_limited:
             self.renew_sessions()
         logging.error(
-            "%s, pausing all checks for %s min (profile: %s)"
-            % ("Rate limited (429)" if rate_limited else "Cloudflare block (403)",
+            "%s on %s, pausing all checks for %s min (profile: %s)"
+            % ("Rate limited (429)" if rate_limited else "Cloudflare block (403)", detail,
                cooldown // 60, PROFILES[self._session_epoch % len(PROFILES)])
         )
 

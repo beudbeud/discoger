@@ -15,6 +15,8 @@ from telebot import types, util, telebot
 
 from discoger import scrap, utils
 from discoger.checker import PAUSE_DAYS, Checker
+
+DELETE_PAGE = 10
 from discoger.database import UserDatabases
 
 
@@ -50,7 +52,7 @@ class Discoger:
             "/help": "Gives you information about the available commands",
             "/list": "Show all items in your following list",
             "/status": "When your list was last checked and when the next check is",
-            "/delete": "Delete item from the following list",
+            "/delete": "Pick releases to remove from your following list",
             "/wantlist": "Synchronize Discogs wantlist to following list",
             "https://www.discogs.com/release|master/.*": "Add release or master release in following list (ex: https://www.discogs.com/release/26741825)",
         }
@@ -177,52 +179,85 @@ class Discoger:
         for chunk in util.split_string("\n".join(lines), 3000):
             utils.send_msg(self.bot, chat_id, chunk, disable_web_page_preview=True)
 
-    def _handle_delete(self, message):
-        answer = self.bot.reply_to(message, "Which item do you want to delete from your list?")
-        self.bot.register_next_step_handler(answer, self._process_delete_step)
+    def _delete_keyboard(self, release_list, page):
+        """One button per release, DELETE_PAGE per page, with page navigation."""
+        pages = max(1, -(-len(release_list) // DELETE_PAGE))
+        page = min(max(page, 0), pages - 1)
+        markup = types.InlineKeyboardMarkup()
+        for item in release_list[page * DELETE_PAGE:(page + 1) * DELETE_PAGE]:
+            label = "✖ %s - %s" % (item["artist"], item["title"])
+            markup.row(types.InlineKeyboardButton(
+                label if len(label) <= 60 else label[:59] + "…",
+                callback_data="del:%s:%s" % (item["release_id"], page),
+            ))
+        if pages > 1:
+            nav = []
+            if page > 0:
+                nav.append(types.InlineKeyboardButton("‹ Prev", callback_data="delpage:%s" % (page - 1)))
+            nav.append(types.InlineKeyboardButton("%s/%s" % (page + 1, pages), callback_data="delpage:%s" % page))
+            if page < pages - 1:
+                nav.append(types.InlineKeyboardButton("Next ›", callback_data="delpage:%s" % (page + 1)))
+            markup.row(*nav)
+        return markup
 
-    def _process_delete_step(self, message):
+    def _handle_delete(self, message):
         chat_id = message.chat.id
-        try:
-            idx = int(message.text)
-        except ValueError:
-            utils.send_msg(self.bot, chat_id, "Please send a valid number.")
-            return
         with self.dbs.lock(chat_id):
-            db = self.dbs.open(chat_id)
-            release_list = db.get("release_list") or []
-            if idx < 0 or idx >= len(release_list):
-                utils.send_msg(self.bot, chat_id, "Index %s is out of range." % idx)
-                return
-            release_list.pop(idx)
-            db["release_list"] = release_list
-            db.save()
-        utils.send_msg(self.bot, chat_id, "%s is deleted from following list" % idx)
+            release_list = self.dbs.open(chat_id).get("release_list") or []
+        if not release_list:
+            utils.send_msg(self.bot, chat_id, "Your following list is empty, send me a url first")
+            return
+        utils.send_msg(self.bot, chat_id, "Tap a release to remove it from your list:",
+                       parse_mode=None, reply_markup=self._delete_keyboard(release_list, 0))
 
     def _handle_button(self, call):
-        """Unfollow / Pause buttons under the alerts."""
+        """Buttons under the alerts (pause, unfollow) and in the /delete list."""
         chat_id = call.message.chat.id
-        action, _, release_id = call.data.partition(":")
+        action, _, data = call.data.partition(":")
+        release_id, page = None, 0
+        if action == "del":
+            release_id, _, page = data.rpartition(":")
+        elif action == "delpage":
+            page = data
+        else:
+            release_id = data
+        answer = None
         with self.dbs.lock(chat_id):
             db = self.dbs.open(chat_id)
             release_list = db.get("release_list") or []
-            idx = next((i for i, item in enumerate(release_list) if str(item["release_id"]) == release_id), None)
-            if idx is None:
+            idx = None
+            if release_id is not None:
+                idx = next((i for i, item in enumerate(release_list) if str(item["release_id"]) == release_id), None)
                 answer = "Not in your following list anymore"
-            elif action == "unfollow":
-                release_list.pop(idx)
-                answer = "Removed from your following list"
-            else:
-                release_list[idx]["paused_until"] = time.time() + PAUSE_DAYS * 86400
-                answer = "No alerts for this one during %s days" % PAUSE_DAYS
             if idx is not None:
+                item = release_list[idx]
+                if action == "pause":
+                    item["paused_until"] = time.time() + PAUSE_DAYS * 86400
+                    answer = "No alerts for this one during %s days" % PAUSE_DAYS
+                else:
+                    release_list.pop(idx)
+                    answer = "Removed %s - %s" % (item["artist"], item["title"])
                 db["release_list"] = release_list
                 db.save()
+        if action in ("del", "delpage"):
+            self._refresh_delete_list(call, release_list, int(page))
         try:
             self.bot.answer_callback_query(call.id, answer)
         except Exception as e:
             # an answer to a click older than a few minutes is refused, the change is done anyway
             logging.warning("Could not answer button click from %s: %s" % (chat_id, e))
+
+    def _refresh_delete_list(self, call, release_list, page):
+        chat_id, message_id = call.message.chat.id, call.message.message_id
+        try:
+            if release_list:
+                self.bot.edit_message_reply_markup(chat_id, message_id,
+                                                   reply_markup=self._delete_keyboard(release_list, page))
+            else:
+                self.bot.edit_message_text("Your following list is empty", chat_id, message_id)
+        except Exception as e:
+            # "message is not modified" when the page did not change
+            logging.debug("Could not refresh delete list for %s: %s" % (chat_id, e))
 
     def _handle_status(self, message):
         chat_id = message.chat.id
@@ -383,7 +418,7 @@ class Discoger:
         )
         self.bot.register_callback_query_handler(
             self._handle_button,
-            func=lambda call: (call.data or "").startswith(("pause:", "unfollow:")),
+            func=lambda call: (call.data or "").startswith(("pause:", "unfollow:", "del:", "delpage:")),
             pass_bot=False,
         )
         self.bot.register_message_handler(

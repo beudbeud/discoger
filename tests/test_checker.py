@@ -226,7 +226,7 @@ def test_nothing_for_sale_skips_scrape(tmp_path, monkeypatch):
     assert checker.check_user("111") == {"checked": 1, "errors": 0, "cf_errors": 0}
 
 
-def test_every_new_listing_notified_oldest_first(tmp_path, monkeypatch):
+def test_several_new_listings_one_message(tmp_path, monkeypatch):
     notify = Notifier()
     checker, dbs = make_checker(tmp_path, notify)
     seed(dbs, "111", [make_item(last_sell={"id": "100"})])
@@ -235,25 +235,55 @@ def test_every_new_listing_notified_oldest_first(tmp_path, monkeypatch):
 
     checker.check_user("111")
 
-    assert [text.rsplit("/", 1)[1] for _, text in notify.sent] == ["101", "103"]
+    assert len(notify.sent) == 1
+    text = notify.sent[0][1]
+    assert text.startswith("**2 new listings for:**")
+    assert text.index("/sell/item/103") < text.index("/sell/item/101")
+    assert "/sell/item/100" not in text
+    # the button opens the sell page, not one of the listings
+    assert notify.kwargs[0]["reply_markup"].keyboard[0][0].url.startswith("https://www.discogs.com/sell/release/42")
     assert dbs.open("111")["release_list"][0]["last_sell"]["id"] == "103"
 
 
-def test_failed_send_keeps_last_sell_on_last_sent(tmp_path, monkeypatch):
-    sent = []
-
-    def notify(chat_id, text, **kwargs):
-        sent.append(text)
-        return True if len(sent) == 1 else None
-
+def test_grouped_message_caps_listings_and_flags_deals(tmp_path, monkeypatch):
+    notify = Notifier()
     checker, dbs = make_checker(tmp_path, notify)
+    seed(dbs, "111", [make_item(last_sell={"id": "100"})])
+    listings = [dict(sale(200 - i), media_condition="Very Good Plus (VG+)") for i in range(7)]
+    monkeypatch.setattr(scrap, "check_sales", lambda *a, **k: listings)
+    monkeypatch.setattr(scrap, "get_price_suggestions",
+                        lambda d, rid: {"Very Good Plus (VG+)": {"value": 20.0, "currency": "EUR"}})
+
+    checker.check_user("111")
+
+    text = notify.sent[0][1]
+    assert text.count("/sell/item/") == 5
+    assert "…and 2 more: https://www.discogs.com/sell/release/42" in text
+    assert "• EUR 10.00 (suggested 20.0 EUR) 🔥 -50% · VG+ / NM · France" in text
+
+
+def test_failed_send_keeps_last_sell(tmp_path, monkeypatch):
+    checker, dbs = make_checker(tmp_path, lambda chat_id, text, **kwargs: None)
     seed(dbs, "111", [make_item(last_sell={"id": "100"})])
     monkeypatch.setattr(scrap, "check_sales", lambda *a, **k: [sale(103), sale(101)])
 
     checker.check_user("111")
 
-    # 101 went out, 103 failed: next cycle retries 103 only
-    assert dbs.open("111")["release_list"][0]["last_sell"]["id"] == "101"
+    # nothing went out: next cycle retries both
+    assert dbs.open("111")["release_list"][0]["last_sell"]["id"] == "100"
+
+
+def test_long_caption_sent_without_photo(tmp_path, monkeypatch):
+    notify = Notifier()
+    checker, dbs = make_checker(tmp_path, notify)
+    item = make_item(last_sell={"id": "100"})
+    item["title"] = "x" * 1100
+    seed(dbs, "111", [item])
+    monkeypatch.setattr(scrap, "check_sales", lambda *a, **k: [sale(101)])
+
+    checker.check_user("111")
+
+    assert notify.kwargs[0]["photo"] is None
 
 
 def test_api_fallback_while_blocked(tmp_path, monkeypatch):

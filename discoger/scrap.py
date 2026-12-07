@@ -85,18 +85,15 @@ def check_sales(http, discogs_url, disable_unofficial, release_id, type_sell):
         rate_limited = response.status_code == 429
         cloudflare = response.status_code in (403, 429) or "cf-mitigated" in response.headers
         if cloudflare:
-            logging.warning(
-                "Cloudflare check FAILED for release %s (status %s, cf-ray %s)"
-                % (release_id, response.status_code, response.headers.get("cf-ray", "?"))
-            )
-            raise ScrapeError("HTTP Error %s" % response.status_code)
+            raise ScrapeError("HTTP Error %s (cf-ray %s)"
+                              % (response.status_code, response.headers.get("cf-ray", "?")))
         response.raise_for_status()
         logging.debug(
             "Cloudflare check OK for release %s (status %s)"
             % (release_id, response.status_code)
         )
     except Exception as e:
-        logging.warning("Network error for release %s: %s" % (release_id, e))
+        # logged once by the caller
         raise ScrapeError(str(e), cloudflare=cloudflare, rate_limited=rate_limited)
 
     soup = BeautifulSoup(response.text, "html.parser")
