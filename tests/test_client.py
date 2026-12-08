@@ -72,7 +72,7 @@ def click(client, chat_id, data):
     client.bot.edits = []
     client.bot.edit_message_reply_markup = lambda c, m, reply_markup: client.bot.edits.append(reply_markup)
     client.bot.edit_message_text = lambda text, c, m: client.bot.edits.append(text)
-    message = SimpleNamespace(chat=SimpleNamespace(id=chat_id), message_id=7)
+    message = SimpleNamespace(chat=SimpleNamespace(id=chat_id), message_id=7, reply_markup=None)
     client._handle_button(SimpleNamespace(id="c", data=data, message=message))
     return answers[0]
 
@@ -90,10 +90,11 @@ def test_buttons_pause_and_unfollow(tmp_path):
     assert "7 days" in click(client, 1, "pause:40")
     assert client.dbs.open(1)["release_list"][0]["paused_until"] > 0
 
+    assert client.bot.edits[0].keyboard[0][0].text.startswith("⏸ Paused until")
+
     assert "Removed" in click(client, 1, "unfollow:41")
     assert [i["release_id"] for i in client.dbs.open(1)["release_list"]] == ["40"]
-    # alert buttons leave the alert message alone
-    assert client.bot.edits == []
+    assert client.bot.edits[0].keyboard[0][0].text == "✖ Unfollowed"
 
     assert "anymore" in click(client, 1, "unfollow:41")
 

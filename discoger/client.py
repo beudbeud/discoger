@@ -221,31 +221,53 @@ class Discoger:
             page = data
         else:
             release_id = data
-        answer = None
+        if action == "done":
+            self._answer(call, None)
+            return
+        answer = label = None
         with self.dbs.lock(chat_id):
             db = self.dbs.open(chat_id)
             release_list = db.get("release_list") or []
             idx = None
             if release_id is not None:
                 idx = next((i for i, item in enumerate(release_list) if str(item["release_id"]) == release_id), None)
-                answer = "Not in your following list anymore"
+                answer = label = "Not in your following list anymore"
             if idx is not None:
                 item = release_list[idx]
                 if action == "pause":
                     item["paused_until"] = time.time() + PAUSE_DAYS * 86400
                     answer = "No alerts for this one during %s days" % PAUSE_DAYS
+                    label = "⏸ Paused until %s" % time.strftime("%d/%m", time.localtime(item["paused_until"]))
                 else:
                     release_list.pop(idx)
                     answer = "Removed %s - %s" % (item["artist"], item["title"])
+                    label = "✖ Unfollowed"
                 db["release_list"] = release_list
                 db.save()
         if action in ("del", "delpage"):
             self._refresh_delete_list(call, release_list, int(page))
+        else:
+            self._mark_alert(call, label)
+        self._answer(call, answer)
+
+    def _answer(self, call, text):
         try:
-            self.bot.answer_callback_query(call.id, answer)
+            self.bot.answer_callback_query(call.id, text)
         except Exception as e:
             # an answer to a click older than a few minutes is refused, the change is done anyway
-            logging.warning("Could not answer button click from %s: %s" % (chat_id, e))
+            logging.warning("Could not answer button click from %s: %s" % (call.message.chat.id, e))
+
+    def _mark_alert(self, call, label):
+        """Replace the pause/unfollow buttons of an alert by what was done, the toast alone is easy to miss."""
+        markup = types.InlineKeyboardMarkup()
+        old = call.message.reply_markup
+        if old and old.keyboard and old.keyboard[0][0].url:
+            markup.row(old.keyboard[0][0])
+        markup.row(types.InlineKeyboardButton(label, callback_data="done:"))
+        try:
+            self.bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=markup)
+        except Exception as e:
+            logging.debug("Could not update alert buttons for %s: %s" % (call.message.chat.id, e))
 
     def _refresh_delete_list(self, call, release_list, page):
         chat_id, message_id = call.message.chat.id, call.message.message_id
@@ -418,7 +440,7 @@ class Discoger:
         )
         self.bot.register_callback_query_handler(
             self._handle_button,
-            func=lambda call: (call.data or "").startswith(("pause:", "unfollow:", "del:", "delpage:")),
+            func=lambda call: (call.data or "").startswith(("pause:", "unfollow:", "del:", "delpage:", "done:")),
             pass_bot=False,
         )
         self.bot.register_message_handler(
