@@ -21,6 +21,27 @@ def test_lock_same_for_int_and_str(tmp_path):
     assert dbs.lock(123) is dbs.lock("123")
 
 
+def test_save_never_leaves_a_cut_file(tmp_path, monkeypatch):
+    import sys
+
+    dbs = UserDatabases(tmp_path)
+    db = dbs.open(1)
+    db["release_list"] = [{"release_id": "40"}]
+
+    def crash(data, stream, **kwargs):
+        stream.write("release_list:\n- rel")
+        raise OSError("No space left on device")
+
+    # yamldb writes with oyaml, and saves on every assignment
+    monkeypatch.setattr(sys.modules["yamldb.YamlDB"].yaml, "dump", crash)
+    try:
+        db["release_list"] = []
+    except OSError:
+        pass
+    assert dbs.open(1)["release_list"] == [{"release_id": "40"}]
+    assert dbs.chat_ids() == ["1"]
+
+
 def test_send_msg_falls_back_to_plain_text():
     bot = Bot(fail_markdown=True)
     assert utils.send_msg(bot, 1, "Some_Artist") is True

@@ -1,7 +1,18 @@
+import os
 import threading
 from pathlib import Path
 
 from yamldb.YamlDB import YamlDB
+
+
+class AtomicYamlDB(YamlDB):
+    """YamlDB empties the file before writing it: a stop in between left an
+    empty or cut list. Writing a temporary file and renaming it is all or nothing."""
+
+    def save(self, filename=None):
+        name = filename or self.filename
+        super().save(name + ".tmp")
+        os.replace(name + ".tmp", name)
 
 
 class UserDatabases:
@@ -22,7 +33,7 @@ class UserDatabases:
             return self._locks[chat_id]
 
     def open(self, chat_id) -> YamlDB:
-        return YamlDB(filename=str(self.directory / ("%s.yaml" % chat_id)))
+        return AtomicYamlDB(filename=str(self.directory / ("%s.yaml" % chat_id)))
 
     def exists(self, chat_id):
         return (self.directory / ("%s.yaml" % chat_id)).is_file()
