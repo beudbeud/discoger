@@ -469,7 +469,8 @@ class Checker:
             db = self.dbs.open(chat_id)
             release_list = list(db.get("release_list") or [])
             stored_chat_id = db.get("chat_id") or chat_id
-            if not release_list or (db.get("editions_report") or {}).get("month") == month:
+            if not db.get("editions_enabled") or not release_list \
+                    or (db.get("editions_report") or {}).get("month") == month:
                 return
 
         updates, masters, failed = {}, {}, 0

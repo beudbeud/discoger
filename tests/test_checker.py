@@ -41,6 +41,7 @@ def seed(dbs, chat_id, items):
     db = dbs.open(chat_id)
     db["chat_id"] = int(chat_id)
     db["release_list"] = items
+    db["editions_enabled"] = True
     db.save()
 
 
@@ -528,3 +529,15 @@ def test_editions_page_escapes_and_caps(tmp_path):
     assert '<a href="https://t.me/Discogers_bot?start=f0">☐ Follow</a> · <a href="https://www.discogs.com/release/0">' in text
     assert '?start=f1">☑ Following</a>' in text
     assert markup is None
+
+
+def test_editions_report_off_by_default(tmp_path, monkeypatch):
+    notify = Notifier()
+    checker, dbs = make_checker(tmp_path, notify)
+    seed(dbs, "111", [make_item()])
+    db = dbs.open("111")
+    db["editions_enabled"] = False
+    db.save()
+    monkeypatch.setattr(scrap, "get_master_id", lambda d, rid: pytest.fail("no API call when off"))
+    checker.report_editions("111", "2026-12")
+    assert notify.sent == []

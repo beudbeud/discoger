@@ -54,6 +54,7 @@ class Discoger:
             "/status": "When your list was last checked and when the next check is",
             "/delete": "Pick releases to remove from your following list",
             "/wantlist": "Synchronize Discogs wantlist to following list",
+            "/report": "Turn on or off the monthly report of new pressings",
             "https://www.discogs.com/release|master/.*": "Add release or master release in following list (ex: https://www.discogs.com/release/26741825)",
         }
 
@@ -369,6 +370,24 @@ class Discoger:
             # "message is not modified" when the page did not change
             logging.debug("Could not refresh delete list for %s: %s" % (chat_id, e))
 
+    def _handle_report(self, message):
+        chat_id = message.chat.id
+        with self.dbs.lock(chat_id):
+            db = self.dbs.open(chat_id)
+            enabled = not db.get("editions_enabled")
+            db["editions_enabled"] = enabled
+            db["chat_id"] = chat_id
+            db.save()
+            sent_this_month = (db.get("editions_report") or {}).get("month") == time.strftime("%Y-%m")
+        if not enabled:
+            text = "Monthly report of new pressings: off. Send /report to turn it back on"
+        else:
+            next_one = "on the 1st" if sent_this_month else (
+                "today" if time.localtime().tm_hour < 10 else "tomorrow")
+            text = ("Monthly report of new pressings: on. The next one comes %s at 10:00, "
+                    "send /report to turn it off" % next_one)
+        utils.send_msg(self.bot, chat_id, text, parse_mode=None)
+
     def _handle_status(self, message):
         chat_id = message.chat.id
         with self.dbs.lock(chat_id):
@@ -522,6 +541,11 @@ class Discoger:
         self.bot.register_message_handler(
             self._guard(self._handle_wantlist),
             commands=["wantlist"],
+            pass_bot=False,
+        )
+        self.bot.register_message_handler(
+            self._guard(self._handle_report),
+            commands=["report"],
             pass_bot=False,
         )
         self.bot.register_message_handler(

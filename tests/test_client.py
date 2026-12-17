@@ -177,3 +177,13 @@ def test_editions_report_pages_and_checkboxes(tmp_path):
 
     press("editions:2026-11:1")
     assert "latest" in answers[-1]
+
+
+def test_report_command_toggles(tmp_path):
+    client = make_client(tmp_path, allow_registration=True)
+    message = SimpleNamespace(chat=SimpleNamespace(id=1))
+    assert not client.dbs.open(1).get("editions_enabled")
+    client._handle_report(message)
+    assert client.dbs.open(1)["editions_enabled"] is True and ": on." in client.bot.sent[-1][1]
+    client._handle_report(message)
+    assert client.dbs.open(1)["editions_enabled"] is False and ": off." in client.bot.sent[-1][1]

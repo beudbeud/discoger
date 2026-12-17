@@ -10,7 +10,7 @@ Discoger Bot is a Telegram bot that allows you to be notified when a new sale fo
 - `/delete` shows your list as buttons: tap a release to remove it
 - "Good deal" badge when a listing is at least 20% under the Discogs suggested price for its media condition
 - Synchronize your Discogs wantlist (`/wantlist`)
-- Monthly report of the new vinyl pressings (this year or last year) of the albums you follow, sent at 10:00 (server time) on the 1st, with a checkbox to follow each one
+- `/report`: turn on (off by default) a monthly report of the new vinyl pressings (this year or last year) of the albums you follow, sent at 10:00 (server time) on the 1st, with a checkbox to follow each one
 - `/status`: when your list was last checked and when the next check is
 - `/stats` (admin only): users, followed releases, checks, errors and alerts sent over the last 24h
 - Scheduled checks (every `schedule_time` minutes) with Cloudflare-resilient scraping (curl_cffi with browser impersonation); while the website is blocked, alerts come from the Discogs API
