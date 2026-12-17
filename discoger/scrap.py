@@ -58,6 +58,25 @@ def get_price_suggestions(d, release_id):
         return {}
 
 
+def get_master_id(d, release_id):
+    """Master of a release, 0 when it has none (single pressing), None on any API error."""
+    try:
+        return d._get("%s/releases/%s" % (d._base_url, release_id)).get("master_id") or 0
+    except Exception as e:
+        logging.warning("Could not fetch master of release %s: %s" % (release_id, e))
+        return None
+
+
+def get_vinyl_versions(d, master_id):
+    """The 100 most recent vinyl pressings of a master, or None on any API error."""
+    try:
+        return d._get("%s/masters/%s/versions?format=Vinyl&sort=released&sort_order=desc&per_page=100"
+                      % (d._base_url, master_id))["versions"]
+    except Exception as e:
+        logging.warning("Could not fetch versions of master %s: %s" % (master_id, e))
+        return None
+
+
 def check_sales(http, discogs_url, disable_unofficial, release_id, type_sell):
     """Eligible listings on the first page, newest (highest id) first."""
     if type_sell == "master":

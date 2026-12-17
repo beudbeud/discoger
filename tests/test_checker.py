@@ -3,7 +3,7 @@ import time
 import pytest
 
 from discoger import scrap
-from discoger.checker import Checker
+from discoger.checker import Checker, editions_page
 from discoger.database import UserDatabases
 
 
@@ -457,3 +457,74 @@ def test_next_check_matches_due_chat_ids(tmp_path):
         minute = checker.next_check(chat_id, 45, minute=1000)
         assert 1000 <= minute < 1045
         assert chat_id in checker.due_chat_ids(45, minute=minute)
+
+
+def version(version_id, released="", fmt="LP, Album, RE"):
+    return {"id": version_id, "released": released or time.strftime("%Y"), "format": fmt, "country": "US"}
+
+
+def test_editions_report(tmp_path, monkeypatch):
+    notify = Notifier()
+    checker, dbs = make_checker(tmp_path, notify)
+    seed(dbs, "111", [make_item("42"), make_item("43"), make_item("44")])
+    # 42 and 43 are two pressings of the same album, 44 has no master
+    monkeypatch.setattr(scrap, "get_master_id", lambda d, rid: {"42": 7, "43": 7, "44": 0}[rid])
+    versions = [version(43), version(50), version(51, "1977"), version(52, fmt="LP, Unofficial Release"),
+                version(53, fmt="LP, Test Pressing")]
+    monkeypatch.setattr(scrap, "get_vinyl_versions", lambda d, mid: list(versions))
+
+    checker.report_editions("111", "2026-12")
+    assert len(notify.sent) == 1
+    text = notify.sent[0][1]
+    assert text.count("Pink Floyd - Animals") == 1
+    assert '<a href="https://www.discogs.com/release/50">LP, Album, RE (' in text
+    for hidden in ("/release/43", "/release/51", "/release/52", "/release/53"):
+        assert hidden not in text
+
+    # once a month only
+    checker.report_editions("111", "2026-12")
+    assert len(notify.sent) == 1
+
+    # next month: only what was added since
+    versions.append(version(60))
+    checker.report_editions("111", "2027-01")
+    assert "/release/60" in notify.sent[1][1] and "/release/50" not in notify.sent[1][1]
+
+    checker.report_editions("111", "2027-02")
+    assert "Nothing new" in notify.sent[2][1]
+
+
+@pytest.mark.parametrize("api_down, sent", [(True, True), (False, None)])
+def test_editions_report_retried_after_failure(tmp_path, monkeypatch, api_down, sent):
+    calls = []
+    checker, dbs = make_checker(tmp_path, lambda *a, **k: calls.append(a) or sent)
+    seed(dbs, "111", [make_item()])
+    monkeypatch.setattr(scrap, "get_master_id", lambda d, rid: 7)
+    monkeypatch.setattr(scrap, "get_vinyl_versions", lambda d, mid: None if api_down else [version(50)])
+    checker.report_editions("111", "2026-12")
+    assert len(calls) == (0 if api_down else 1)
+    db = dbs.open("111")
+    assert db.get("editions_report") is None
+    assert "last_version" not in db["release_list"][0]
+
+
+def test_editions_report_removes_user_who_blocked_the_bot(tmp_path, monkeypatch):
+    checker, dbs = make_checker(tmp_path, Notifier(blocked=True))
+    seed(dbs, "111", [make_item()])
+    monkeypatch.setattr(scrap, "get_master_id", lambda d, rid: 0)
+    checker.report_editions("111", "2026-12")
+    assert not dbs.exists("111")
+
+
+def test_editions_page_escapes_and_caps(tmp_path):
+    checker, _ = make_checker(tmp_path, Notifier())
+    item = dict(make_item(), artist="Iron & Wine", title="<3")
+    album = checker._editions_album(item, 7, [version(i) for i in range(7)], 6)
+    report = {"month": "2026-12", "title": "x", "albums": [album], "bot": "Discogers_bot"}
+    text, markup = editions_page(report, 0, {"1"})
+    assert "<b>Iron &amp; Wine - &lt;3</b>" in text
+    assert text.count("/release/") == 5
+    assert '/master/7">…and 2 more</a>' in text
+    assert '<a href="https://t.me/Discogers_bot?start=f0">☐ Follow</a> · <a href="https://www.discogs.com/release/0">' in text
+    assert '?start=f1">☑ Following</a>' in text
+    assert markup is None

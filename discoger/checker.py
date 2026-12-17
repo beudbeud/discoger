@@ -1,3 +1,4 @@
+import html
 import logging
 import re
 import threading
@@ -34,11 +35,15 @@ NEW_SELL_TEXT = (
 )
 
 
+DISCOGS_URL = "https://www.discogs.com"
 # a listing this far under the suggested price for its condition is flagged
 DEAL_RATIO = 0.8
 PAUSE_DAYS = 7
 # listings detailed in one grouped alert, the rest is a link to the sell page
 MAX_GROUPED = 5
+# albums per page of the monthly report: at MAX_GROUPED pressings each, a page
+# stays under Telegram's 4096 characters
+EDITIONS_PAGE = 5
 # Telegram refuses longer photo captions
 CAPTION_LIMIT = 1024
 
@@ -51,6 +56,40 @@ def alert_buttons(release_id, url):
         types.InlineKeyboardButton("Unfollow", callback_data="unfollow:%s" % release_id),
     )
     return markup
+
+
+def editions_page(report, page, followed=()):
+    """(text, buttons) of one page of a monthly report of new pressings. Each
+    pressing has a checkbox, ticked when its release id is in followed: a link
+    that sends "/start f<release id>" to the bot, as buttons only go under a message."""
+    albums = report["albums"]
+    if not albums:
+        return report["title"] + "\n\nNothing new for the releases you follow", None
+    pages = -(-len(albums) // EDITIONS_PAGE)
+    page = min(max(page, 0), pages - 1)
+    blocks = [report["title"]]
+    for album in albums[page * EDITIONS_PAGE:(page + 1) * EDITIONS_PAGE]:
+        lines = ["<b>%s</b>" % html.escape("%s - %s" % (album["artist"], album["title"]))]
+        for version in album["versions"]:
+            lines.append('<a href="https://t.me/%s?start=f%s">%s</a> · <a href="%s/release/%s">%s</a>' % (
+                report["bot"], version["id"], "☑ Following" if version["id"] in followed else "☐ Follow",
+                DISCOGS_URL, version["id"], html.escape(version["label"])))
+        if album["more"]:
+            lines.append('<a href="%s/master/%s">…and %s more</a>' % (DISCOGS_URL, album["master_id"], album["more"]))
+        blocks.append("\n".join(lines))
+    blocks.append("Tap Follow to get the alerts of a pressing")
+    if pages == 1:
+        return "\n\n".join(blocks), None
+
+    nav = [("%s/%s" % (page + 1, pages), page)]
+    if page > 0:
+        nav.insert(0, ("‹ Prev", page - 1))
+    if page < pages - 1:
+        nav.append(("Next ›", page + 1))
+    markup = types.InlineKeyboardMarkup()
+    markup.row(*[types.InlineKeyboardButton(label, callback_data="editions:%s:%s" % (report["month"], target))
+                 for label, target in nav])
+    return "\n\n".join(blocks), markup
 
 
 def format_price(ref):
@@ -102,13 +141,14 @@ class Checker:
     """
 
     def __init__(self, d, dbs, notify, disable_unofficial=True, admin_chat_id=None,
-                 discogs_url="https://www.discogs.com", pause=2.5, workers=1, cooldown=3600,
-                 rate_cooldown=600):
+                 discogs_url=DISCOGS_URL, pause=2.5, workers=1, cooldown=3600,
+                 rate_cooldown=600, bot_username=None):
         self.d = d
         self.dbs = dbs
         self.notify = notify
         self.disable_unofficial = disable_unofficial
         self.admin_chat_id = admin_chat_id
+        self.bot_username = bot_username
         self.discogs_url = discogs_url
         # ponytail: per-worker pacing before each request (stats call and scrape). Discogs allows 25
         # unauthenticated requests/min (moving 60s window); 2.5s + request
@@ -413,6 +453,109 @@ class Checker:
                 db.save()
 
         return stats
+
+    def editions_cycle(self):
+        """Monthly report of new vinyl pressings, for the users who did not get
+        this month's yet."""
+        month = time.strftime("%Y-%m")
+        for chat_id in self.dbs.chat_ids():
+            try:
+                self.report_editions(chat_id, month)
+            except Exception:
+                logging.exception("New pressings report failed for user %s" % chat_id)
+
+    def report_editions(self, chat_id, month):
+        with self.dbs.lock(chat_id):
+            db = self.dbs.open(chat_id)
+            release_list = list(db.get("release_list") or [])
+            stored_chat_id = db.get("chat_id") or chat_id
+            if not release_list or (db.get("editions_report") or {}).get("month") == month:
+                return
+
+        updates, masters, failed = {}, {}, 0
+        for item in release_list:
+            master_id = item["release_id"] if item.get("type") == "master" else item.get("master_id")
+            if master_id is None:
+                time.sleep(self.pause)
+                master_id = scrap.get_master_id(self.d, item["release_id"])
+                if master_id is None:
+                    failed += 1
+                    continue
+                updates[item["release_id"]] = {"master_id": master_id}
+            if master_id:
+                # several pressings of the same album are reported once
+                masters.setdefault(str(master_id), []).append(item)
+
+        followed = {str(item["release_id"]) for item in release_list if item.get("type") != "master"}
+        albums = []
+        for master_id, items in masters.items():
+            time.sleep(self.pause)
+            versions = scrap.get_vinyl_versions(self.d, master_id)
+            if versions is None:
+                failed += 1
+                continue
+            # Discogs ids only go up: anything above the last one seen was added since
+            last = max(item.get("last_version") or 0 for item in items)
+            new = [v for v in versions if v["id"] > last and self._is_new_pressing(v, followed)]
+            newest = max([last] + [v["id"] for v in versions])
+            if new:
+                albums.append(self._editions_album(items[0], master_id, new, newest))
+            for item in items:
+                updates.setdefault(item["release_id"], {})["last_version"] = newest
+
+        if failed and not masters or masters and failed >= len(masters):
+            logging.error("New pressings report for user %s: Discogs API unavailable, retry tomorrow" % chat_id)
+            return
+
+        report = {"month": month, "title": "📀 New vinyl pressings, %s" % month, "albums": albums,
+                  "bot": self.bot_username, "page": 0}
+        text, markup = editions_page(report, 0)
+        sent = self.notify(stored_chat_id, text, parse_mode="HTML", disable_web_page_preview=True,
+                           reply_markup=markup)
+        if sent is False:
+            self.dbs.delete(chat_id)
+            logging.info("User %s blocked the bot, removed from database" % chat_id)
+            return
+        if not sent:
+            # nothing saved: the report is retried tomorrow
+            return
+
+        # to tick the checkboxes of this message later
+        report["message_id"] = getattr(sent, "message_id", None)
+        with self.dbs.lock(chat_id):
+            db = self.dbs.open(chat_id)
+            # the list may have changed during the API calls
+            for item in db["release_list"]:
+                item.update(updates.get(item["release_id"], {}))
+            # kept for the page buttons
+            db["editions_report"] = report
+            db.save()
+
+    def _is_new_pressing(self, version, followed):
+        """Old pressings get added to Discogs every day: keep those released
+        this year or last year."""
+        released = str(version.get("released") or "")[:4]
+        if not released.isdigit() or int(released) < time.localtime().tm_year - 1:
+            return False
+        fmt = version.get("format") or ""
+        if "Test Pressing" in fmt or (self.disable_unofficial and "Unofficial" in fmt):
+            return False
+        return str(version["id"]) not in followed
+
+    def _editions_album(self, item, master_id, versions, newest):
+        """What the report keeps of an album, enough to follow a pressing without an API call."""
+        shown = []
+        for v in versions[:MAX_GROUPED]:
+            details = ", ".join(str(v[key]) for key in ("released", "country") if v.get(key))
+            shown.append({"id": str(v["id"]), "label": "%s (%s)" % (v.get("format") or "Vinyl", details)})
+        return {
+            "artist": item["artist"],
+            "title": item["title"],
+            "master_id": master_id,
+            "last_version": newest,
+            "versions": shown,
+            "more": len(versions) - len(shown),
+        }
 
     def _record(self, stats, alerts):
         now = time.time()

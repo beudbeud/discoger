@@ -14,7 +14,7 @@ from time import sleep
 from telebot import types, util, telebot
 
 from discoger import scrap, utils
-from discoger.checker import PAUSE_DAYS, Checker
+from discoger.checker import DISCOGS_URL, PAUSE_DAYS, Checker, editions_page
 
 DELETE_PAGE = 10
 from discoger.database import UserDatabases
@@ -64,6 +64,12 @@ class Discoger:
             logging.error("Error: Unable to authenticate.")
             raise SystemExit(e)
 
+        try:
+            bot_username = self.bot.get_me().username
+        except Exception as e:
+            logging.error("Error: Unable to reach Telegram.")
+            raise SystemExit(e)
+
         self.dbs = UserDatabases(self.home + "/.config/discoger/databases")
         self.checker = Checker(
             d=self.d,
@@ -72,9 +78,11 @@ class Discoger:
             disable_unofficial=self.config["DEFAULT"].getboolean("disable_unofficial", fallback=True),
             admin_chat_id=self.admin_chat_id,
             discogs_url=self.discogs_url,
+            bot_username=bot_username,
         )
 
         self._check_thread = None
+        self._editions_thread = None
         self._check_thread_lock = threading.Lock()
 
         self._register_handlers()
@@ -107,6 +115,10 @@ class Discoger:
 
     def _handle_start(self, message):
         chat_id = message.chat.id
+        payload = (message.text or "").partition(" ")[2]
+        if payload[:1] == "f" and payload[1:].isdigit():
+            self._follow_from_report(message, payload[1:])
+            return
         with self.dbs.lock(chat_id):
             db = self.dbs.open(chat_id)
             if not db.get("release_list"):
@@ -250,6 +262,82 @@ class Discoger:
             self._mark_alert(call, label)
         self._answer(call, answer)
 
+    def _handle_editions(self, call):
+        """Prev/next buttons of the monthly report."""
+        chat_id = call.message.chat.id
+        _, month, page = call.data.split(":")
+        with self.dbs.lock(chat_id):
+            db = self.dbs.open(chat_id)
+            report = db.get("editions_report") or {}
+            if report.get("month") != month:
+                self._answer(call, "Only the latest report can be used")
+                return
+            # the checkboxes redraw the page shown
+            report["page"] = int(page)
+            db["editions_report"] = report
+            db.save()
+            followed = self._followed(db)
+        self._show_report(chat_id, call.message.message_id, report, followed)
+        self._answer(call, None)
+
+    def _follow_from_report(self, message, release_id):
+        """A checkbox of the report: "/start f<release id>"."""
+        chat_id = message.chat.id
+        with self.dbs.lock(chat_id):
+            db = self.dbs.open(chat_id)
+            report = db.get("editions_report") or {}
+            release_list = db.get("release_list") or []
+            answer = self._toggle_edition(report, release_list, release_id) if report else None
+            db["release_list"] = release_list
+            db.save()
+            followed = self._followed(db)
+        try:
+            # the "/start ..." the checkbox sent is clutter
+            self.bot.delete_message(chat_id, message.message_id)
+        except Exception as e:
+            logging.debug("Could not delete checkbox message for %s: %s" % (chat_id, e))
+        if answer and not answer.startswith("Not in"):
+            self._show_report(chat_id, report.get("message_id"), report, followed)
+        else:
+            utils.send_msg(self.bot, chat_id, "This pressing is not in your latest report anymore", parse_mode=None)
+
+    def _show_report(self, chat_id, message_id, report, followed):
+        if not message_id:
+            return
+        text, markup = editions_page(report, report.get("page") or 0, followed)
+        try:
+            self.bot.edit_message_text(text, chat_id, message_id, parse_mode="HTML",
+                                       disable_web_page_preview=True, reply_markup=markup)
+        except Exception as e:
+            # "message is not modified" when nothing changed
+            logging.debug("Could not refresh report for %s: %s" % (chat_id, e))
+
+    @staticmethod
+    def _followed(db):
+        return {str(item["release_id"]) for item in db.get("release_list") or [] if item.get("type") != "master"}
+
+    def _toggle_edition(self, report, release_list, release_id):
+        """Follow or unfollow a pressing of the report, in place. Returns what was done."""
+        for i, item in enumerate(release_list):
+            if str(item["release_id"]) == release_id and item.get("type") != "master":
+                release_list.pop(i)
+                return "Unfollowed %s - %s" % (item["artist"], item["title"])
+        for album in report["albums"]:
+            if any(version["id"] == release_id for version in album["versions"]):
+                release_list.append({
+                    "release_id": release_id,
+                    "artist": album["artist"],
+                    "title": album["title"],
+                    "url": "%s/release/%s" % (DISCOGS_URL, release_id),
+                    "type": "release",
+                    "image": None,  # fetched by the next check
+                    "last_sell": {},
+                    "master_id": int(album["master_id"]),
+                    "last_version": album["last_version"],
+                })
+                return "Following %s - %s" % (album["artist"], album["title"])
+        return "Not in this report anymore"
+
     def _answer(self, call, text):
         try:
             self.bot.answer_callback_query(call.id, text)
@@ -386,6 +474,14 @@ class Discoger:
         if not self._start_check(self.checker.check_cycle, due):
             logging.warning("Previous check still running, skipping users %s" % due)
 
+    def _scheduled_editions(self):
+        """Runs daily, each user gets one report a month: a missed or failed
+        one goes out the next day. Own thread, as it is long and API only."""
+        if self._editions_thread and self._editions_thread.is_alive():
+            return
+        self._editions_thread = threading.Thread(target=self.checker.editions_cycle, daemon=True)
+        self._editions_thread.start()
+
     # -------------------------------------------------------------------------
     # Wiring
     # -------------------------------------------------------------------------
@@ -443,6 +539,11 @@ class Discoger:
             func=lambda call: (call.data or "").startswith(("pause:", "unfollow:", "del:", "delpage:", "done:")),
             pass_bot=False,
         )
+        self.bot.register_callback_query_handler(
+            self._handle_editions,
+            func=lambda call: (call.data or "").startswith("editions:"),
+            pass_bot=False,
+        )
         self.bot.register_message_handler(
             self._guard(self._handle_add_release),
             regexp="^https://www.discogs.com/.*(release|master)/.*",
@@ -465,6 +566,7 @@ class Discoger:
 
     def _run(self):
         schedule.every(1).minutes.do(self._scheduled_check)
+        schedule.every().day.at("10:00").do(self._scheduled_editions)
         polling_thread = threading.Thread(target=self._bot_polling, daemon=True)
         polling_thread.start()
         while True:

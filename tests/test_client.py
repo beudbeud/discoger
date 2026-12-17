@@ -132,3 +132,48 @@ def test_stats_admin_only(tmp_path):
     client.admin_chat_id = "999"
     client._handle_stats(SimpleNamespace(chat=SimpleNamespace(id=1)))
     assert client.bot.sent == []
+
+
+def test_editions_report_pages_and_checkboxes(tmp_path):
+    client = make_client(tmp_path, allow_registration=True)
+    seed_list(client, 1, 1)
+    db = client.dbs.open(1)
+    db["editions_report"] = {"month": "2026-12", "title": "📀 New", "bot": "B", "page": 0, "message_id": 7,
+                             "albums": [{"artist": "ดำสนิท", "title": "T%s." % i, "master_id": "7",
+                                         "last_version": 200, "more": 0,
+                                         "versions": [{"id": str(100 + i), "label": "LP"}]} for i in range(12)]}
+    db.save()
+    edits, answers, deleted = [], [], []
+    client.bot.edit_message_text = lambda text, c, m, reply_markup, **k: edits.append((text, labels(reply_markup)))
+    client.bot.answer_callback_query = lambda call_id, text: answers.append(text)
+    client.bot.delete_message = lambda c, m: deleted.append(m)
+
+    def press(data):
+        message = SimpleNamespace(chat=SimpleNamespace(id=1), message_id=7)
+        client._handle_editions(SimpleNamespace(id="c", data=data, message=message))
+
+    def tick(release_id):
+        client._handle_start(SimpleNamespace(chat=SimpleNamespace(id=1), message_id=9,
+                                             text="/start f%s" % release_id))
+
+    def following():
+        return [item["release_id"] for item in client.dbs.open(1)["release_list"]]
+
+    press("editions:2026-12:1")
+    text, buttons = edits[-1]
+    assert "ดำสนิท - T5." in text and "T9." in text and "T4." not in text and "T10." not in text
+    assert buttons == ["‹ Prev", "2/3", "Next ›"]
+
+    # ticking redraws the page shown, and removes the "/start" it sent
+    tick(106)
+    assert following() == ["40", "106"] and deleted == [9]
+    assert '?start=f106">☑ Following</a>' in edits[-1][0] and "T5." in edits[-1][0]
+    tick(106)
+    assert following() == ["40"] and '?start=f106">☐ Follow</a>' in edits[-1][0]
+
+    # a pressing not in the latest report changes nothing
+    tick(999)
+    assert following() == ["40"] and "not in your latest report" in client.bot.sent[-1][1]
+
+    press("editions:2026-11:1")
+    assert "latest" in answers[-1]
